@@ -280,7 +280,7 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
                     usleep(25_000 * $try);
                     continue;
                 }
-                if ($this->factory !== null && !$reconnected && $this->isDisconnect($error)) {
+                if ($this->factory !== null && !$reconnected && ($this->isDisconnect($error) || !$this->isAlive())) {
                     $reconnected = true;
                     $this->pdo = null;
                     continue;
@@ -347,8 +347,28 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
         $state = $this->sqlState($error);
         $code = $this->driverCode($error);
 
-        return str_starts_with($state, '08') || in_array($code, [2002, 2006, 2013], true)
+        return str_starts_with($state, '08') || in_array($state, ['57P01', '57P02', '57P03'], true)
+            || in_array($code, [2002, 2006, 2013], true)
             || str_contains($error->getMessage(), 'server has gone away') || str_contains($error->getMessage(), 'no connection to the server');
+    }
+
+    /**
+     * Whether the current connection still answers. pdo_pgsql reports a connection closed by the server (for
+     * example pg_terminate_backend) as a generic SQLSTATE HY000, so the error alone cannot tell a lost connection
+     * from a statement error: a trivial query on the same connection can.
+     */
+    private function isAlive(): bool
+    {
+        if ($this->pdo === null) {
+            return false;
+        }
+        try {
+            $this->pdo->query('SELECT 1');
+
+            return true;
+        } catch (PDOException) {
+            return false;
+        }
     }
 
     private function driverCode(PDOException $error): int

@@ -25,7 +25,7 @@ final class MysqlStoreTest extends TestCase
 
     protected function setUp(): void
     {
-        foreach (['gts_', 'gts_ret_', 'gts_tamper_', 'gts_one_', 'gts_two_', 'gts_kill_'] as $prefix) {
+        foreach (['gts_', 'gts_ret_', 'gts_tamper_', 'gts_one_', 'gts_two_', 'gts_kill_', 'gts_perm_'] as $prefix) {
             $this->pdo()->exec('DROP TABLE IF EXISTS ' . $prefix . 'state, ' . $prefix . 'history');
         }
     }

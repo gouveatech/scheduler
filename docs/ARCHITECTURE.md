@@ -78,7 +78,7 @@ After a restart the cursor continues from the store: with persistent state nothi
 
 ## Stores
 
-`PdoSchedulerStore` implements state and history over SQLite, MySQL 8.4 and PostgreSQL 17 (`initializeSchema: true` creates two tables with the configured prefix). The cursor update is a conditional upsert that never moves backwards; it is atomic per row on the three dialects. Transient errors (deadlock, busy, serialization) are retried; a lost connection is rebuilt through the connection factory closure. Error messages carry only the SQLSTATE: never the DSN, SQL or exception message.
+`PdoSchedulerStore` implements state and history over SQLite, MySQL 8.4 and PostgreSQL 17 (`initializeSchema: true` creates two tables with the configured prefix). The cursor update is a conditional upsert that never moves backwards; it is atomic per row on the three dialects. Transient errors (deadlock, busy, serialization) are retried; a lost connection is rebuilt once per operation through the connection factory closure. A lost connection is recognised by SQLSTATE class 08, PostgreSQL 57P01–57P03, MySQL 2002/2006/2013, or, when the driver reports only a generic HY000 (pdo_pgsql after `pg_terminate_backend`), by a `SELECT 1` probe on the same connection; an error on a connection that still answers is reported, not retried. The retried operations are monotonic upserts, so repeating one is harmless; at worst a history record is written twice. Error messages carry only the SQLSTATE: never the DSN, SQL or exception message.
 
 History is limited to `retention` records per unit (default 100). Records are strict JSON (8 KiB, depth 4) and are validated when read; rows that fail validation are ignored and nothing is unserialized.
 

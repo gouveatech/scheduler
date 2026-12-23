@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use GouveaTech\Scheduler\Execution\ExecutionRecord;
 use GouveaTech\Scheduler\Execution\TaskState;
 use GouveaTech\Scheduler\Execution\TaskStatus;
+use GouveaTech\Scheduler\Exception\StoreException;
 use GouveaTech\Scheduler\Store\PdoSchedulerStore;
 use PDO;
 
@@ -113,6 +114,24 @@ trait StoreConformance
         $state = self::stateOf($store, 'b');
         self::assertNotNull($state->cursor);
         self::assertNull($state->lastRun);
+    }
+
+    public function testAPermanentErrorOnALiveConnectionNeitherReconnectsNorIsMasked(): void
+    {
+        $connections = [];
+        $store = new PdoSchedulerStore(function () use (&$connections): PDO {
+            return $connections[] = $this->pdo();
+        }, 'gts_perm_');
+        $store->createSchema();
+        self::assertTrue($store->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z')));
+        $this->pdo()->exec('DROP TABLE gts_perm_state');
+        try {
+            $store->advance('m', new DateTimeImmutable('2026-03-01T12:01:00Z'));
+            self::fail('A missing table must fail.');
+        } catch (StoreException $error) {
+            self::assertStringNotContainsString('gts_perm_state', $error->getMessage());
+        }
+        self::assertCount(1, $connections, 'the connection still answers, so it is not replaced');
     }
 
     public function testTablesAreSeparatedByPrefix(): void
