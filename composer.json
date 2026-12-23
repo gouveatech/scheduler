@@ -1,0 +1,89 @@
+{
+  "name": "gouveatech/scheduler",
+  "description": "Cron and interval task scheduler with overlap locks, missed-run policies and time zone rules for the GouveaTech PHP Framework.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": [
+    "scheduler",
+    "cron",
+    "tasks",
+    "locks",
+    "timezone",
+    "framework"
+  ],
+  "homepage": "https://github.com/gouveatech/scheduler",
+  "authors": [
+    {
+      "name": "Angelo Gouvea",
+      "homepage": "https://github.com/gouveatech"
+    }
+  ],
+  "support": {
+    "issues": "https://github.com/gouveatech/scheduler/issues",
+    "source": "https://github.com/gouveatech/scheduler",
+    "security": "https://github.com/gouveatech/scheduler/security/policy"
+  },
+  "require": {
+    "php": ">=8.1 <8.6",
+    "gouveatech/cache": "^0.1.0",
+    "gouveatech/console": "^0.1.1",
+    "gouveatech/core": "^0.1.0",
+    "psr/container": "^2.0"
+  },
+  "require-dev": {
+    "gouveatech/events": "^0.1.0",
+    "gouveatech/logging": "^0.1.0",
+    "gouveatech/multitenant": "^0.1.0",
+    "gouveatech/queues": "^0.1.0",
+    "phpstan/phpstan": "^2.1",
+    "phpunit/phpunit": "^10.5",
+    "psr/event-dispatcher": "^1.0",
+    "psr/log": "^3.0"
+  },
+  "suggest": {
+    "ext-pcntl": "Graceful SIGTERM and SIGINT handling for scheduler:work on Linux and other POSIX systems.",
+    "ext-pdo": "Required for the PDO state and history store (SQLite, MySQL, PostgreSQL) and for PDO locks.",
+    "ext-redis": "Required for Redis locks from gouveatech/cache.",
+    "gouveatech/queues": "^0.1.0 to dispatch scheduled tasks to a queue instead of running them inline.",
+    "gouveatech/multitenant": "^0.1.0 to run tenant tasks inside a validated tenant scope.",
+    "psr/event-dispatcher": "^1.0 to publish scheduler events through a PSR-14 dispatcher such as gouveatech/events.",
+    "psr/log": "^3.0 to log scheduler events through a PSR-3 logger such as gouveatech/logging."
+  },
+  "autoload": {
+    "psr-4": {
+      "GouveaTech\\Scheduler\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "GouveaTech\\Scheduler\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "validate-metadata": "composer validate --strict",
+    "lint": "php scripts/lint.php",
+    "test": "phpunit --configuration phpunit.xml.dist",
+    "test:integration": "phpunit --configuration phpunit.integration.xml.dist",
+    "analyse": "phpstan analyse --no-progress --memory-limit=1G",
+    "security-audit": "composer audit --locked",
+    "demo": "php examples/demo.php",
+    "check": [
+      "@validate-metadata",
+      "@lint",
+      "@test",
+      "@analyse",
+      "@security-audit",
+      "@demo"
+    ]
+  },
+  "config": {
+    "sort-packages": true,
+    "allow-plugins": {},
+    "platform-check": true,
+    "platform": {
+      "php": "8.1.0"
+    }
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
+}

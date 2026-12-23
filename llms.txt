@@ -1,0 +1,11 @@
+# GouveaTech Scheduler
+
+> PHP 8.1–8.5 task scheduler for the GouveaTech Framework: five-field cron, calendar helpers, intervals, run-once, windows, IANA zones with daylight-saving policies, overlap locks over gouveatech/cache, bounded missed-run policies, PDO state and history, tenant and Core scope isolation, optional queue dispatch, console commands. Candidate 0.1.0 under independent audit; not published yet.
+
+- [README](README.md): installation, quick start, tasks, triggers, semantics, console, cron and Windows Task Scheduler.
+- [Architecture](docs/ARCHITECTURE.md): contracts, cron dialect, time rules, the tick, locks, delivery, stores, isolation, events, work loop, operations, limitations.
+- [Threat model](docs/THREAT-MODEL.md): trust boundaries and mitigations.
+- [AI agent guidance](docs/ai/README.md): rules for changing and reviewing this package.
+- [Changelog](CHANGELOG.md) and [Security policy](SECURITY.md).
+
+Execution is at least once per occurrence, never exactly once. Locks prevent overlap while held; long tasks call `TaskContext::renewLock()`. Use shared state (`PdoSchedulerStore`) and cross-process locks (file, SQLite or MySQL PDO, Redis) for several instances; Cache 0.1.0 has no PostgreSQL lock backend.
