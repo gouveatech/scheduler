@@ -27,6 +27,7 @@ use GouveaTech\Scheduler\Scheduler;
 use GouveaTech\Scheduler\SchedulerOptions;
 use GouveaTech\Scheduler\StopToken;
 use GouveaTech\Scheduler\Store\InMemoryExecutionHistory;
+use GouveaTech\Scheduler\Store\InMemoryStateStore;
 use GouveaTech\Scheduler\Task\MissedRunPolicy;
 use GouveaTech\Scheduler\Task\TaskTenant;
 use GouveaTech\Scheduler\Tests\Support\CacheClock;
@@ -37,6 +38,8 @@ use RuntimeException;
 
 final class SchedulerTest extends TestCase
 {
+    private ?Scheduler $nestedScheduler = null;
+
     /** @var list<string> */
     private array $runs = [];
 
@@ -86,15 +89,19 @@ final class SchedulerTest extends TestCase
         $scheduler->runDue();
 
         $h->clock->advance(3_600 * 30); // 30 hours down
-        $report = $scheduler->runDue();
-        self::assertSame(['m 12:00', 'm 17:59', 'm 18:00'], $this->runs);
-        $skipped = $report->records[0];
+        $firstChunk = $scheduler->runDue();
+        self::assertSame(['m 12:00'], $this->runs, 'recent runs wait until the bounded skip backlog is drained');
+        $skipped = $firstChunk->records[0];
         self::assertSame(TaskStatus::SKIPPED, $skipped->status);
         self::assertSame(1_000, $skipped->skippedCount);
-        self::assertTrue($skipped->skippedCountCapped, 'counting is bounded: 1799 skipped occurrences are reported as 1000+');
+        self::assertTrue($skipped->skippedCountCapped, 'the first bounded chunk reports that more skipped occurrences remain');
         self::assertSame('2026-03-01T12:01:00+00:00', $skipped->skippedFrom?->format('c'));
-        self::assertSame('2026-03-02T17:58:00+00:00', $skipped->occurrence->format('c'));
+        self::assertSame('2026-03-02T04:40:00+00:00', $skipped->occurrence->format('c'));
+        self::assertTrue($firstChunk->deferred);
 
+        $secondChunk = $scheduler->runDue();
+        self::assertSame('2026-03-02T17:58:00+00:00', $secondChunk->records[0]->occurrence->format('c'));
+        self::assertSame(['m 12:00', 'm 17:59', 'm 18:00'], $this->runs);
         self::assertSame([], $scheduler->runDue()->records, 'nothing is skipped or run twice');
     }
 
@@ -179,6 +186,181 @@ final class SchedulerTest extends TestCase
         self::assertTrue($report->deferred);
         $scheduler->runDue();
         self::assertCount(5, $this->runs);
+    }
+
+    public function testGlobalRunBudgetRotatesAcrossFreshTicks(): void
+    {
+        $h = new Harness('2026-03-01T12:00:05Z');
+        $schedule = new Schedule();
+        $schedule->call('a', $this->recorder('a'))->every(1)->missedRuns(MissedRunPolicy::catchUp(100, 3_600));
+        $schedule->call('b', $this->recorder('b'))->every(1)->missedRuns(MissedRunPolicy::catchUp(100, 3_600));
+        $scheduler = $h->scheduler($schedule, options: new SchedulerOptions('test-runner', maxRunsPerTick: 1, maxIdleSeconds: 1));
+
+        $scheduler->runDue();
+        $scheduler->runDue();
+
+        self::assertCount(2, $this->runs);
+        self::assertNotSame(strtok($this->runs[0], ' '), strtok($this->runs[1], ' '), 'a unit cannot monopolize repeated one-run ticks');
+    }
+
+    public function testGlobalRunBudgetRotatesAcrossFreshMinuteProcessesWithCustomIdleLimit(): void
+    {
+        $h = new Harness('2026-03-01T12:00:30Z');
+        $schedule = new Schedule();
+        $schedule->call('a', $this->recorder('a'))->everyMinute();
+        $schedule->call('b', $this->recorder('b'))->everyMinute();
+        $options = new SchedulerOptions('test-runner', maxRunsPerTick: 1, maxIdleSeconds: 30);
+
+        $first = $h->scheduler($schedule, options: $options)->runDue();
+        $h->clock->advance(60);
+        $second = $h->scheduler($schedule, options: $options)->runDue();
+
+        self::assertCount(1, $first->records);
+        self::assertCount(1, $second->records);
+        self::assertNotSame($first->records[0]->unitKey, $second->records[0]->unitKey, 'successive fresh cron processes rotate the shared budget');
+    }
+
+    public function testSkippedRangeDoesNotPassAnActiveUnitLease(): void
+    {
+        $h = new Harness('2026-03-01T12:09:00Z');
+        $schedule = new Schedule();
+        $schedule->call('m', $this->recorder('m'))->everyMinute()->missedRuns(MissedRunPolicy::skip(60));
+        $scheduler = $h->scheduler($schedule);
+        $h->state->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $owner = $h->locks->tryAcquire('gouveatech-scheduler:m', 60);
+        self::assertNotNull($owner);
+
+        $report = $scheduler->runDue();
+        self::assertTrue($report->lockBlocked);
+        self::assertSame('2026-03-01T12:00:00+00:00', $h->state->get('m')?->cursor?->format('c'));
+        self::assertSame([], $this->runs);
+
+        self::assertTrue($owner->release());
+        $scheduler->runDue();
+        self::assertSame('2026-03-01T12:09:00+00:00', $h->state->get('m')->cursor->format('c'));
+    }
+
+    public function testBlockedSkippedRangeDoesNotRunANewerOccurrenceAfterAOneTimeLockFailure(): void
+    {
+        $h = new Harness('2026-03-01T12:09:00Z');
+        $schedule = new Schedule();
+        $schedule->call('m', $this->recorder('m'))->everyMinute()->missedRuns(MissedRunPolicy::skip(60));
+        $provider = new class (new CacheLockProvider($h->locks)) implements \GouveaTech\Scheduler\Contract\TaskLockProviderInterface {
+            private bool $blocked = false;
+
+            public function __construct(private readonly CacheLockProvider $inner)
+            {
+            }
+
+            public function acquire(string $name, int $seconds): ?\GouveaTech\Scheduler\Contract\TaskLockInterface
+            {
+                if ($name === 'gouveatech-scheduler:m' && !$this->blocked) {
+                    $this->blocked = true;
+
+                    return null;
+                }
+
+                return $this->inner->acquire($name, $seconds);
+            }
+
+            public function sharedAcrossProcesses(): bool
+            {
+                return false;
+            }
+
+            public function sharedAcrossHosts(): bool
+            {
+                return false;
+            }
+        };
+        $h->state->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $scheduler = new Scheduler($schedule->registry(), $h->state, $h->history, $provider, new TaskRunner(), $h->clock, new SchedulerOptions('r'));
+
+        $report = $scheduler->runDue();
+
+        self::assertTrue($report->lockBlocked);
+        self::assertSame('2026-03-01T12:00:00+00:00', $h->state->get('m')?->cursor?->format('c'));
+        self::assertSame([], $this->runs);
+    }
+
+    public function testOverlappingSkipStopsAtAnActiveOccurrenceAndPreservesLaterCompletions(): void
+    {
+        $h = new Harness('2026-03-01T12:09:00Z');
+        $schedule = new Schedule();
+        $schedule->call('m', $this->recorder('m'))->everyMinute()->allowOverlapping(60)->missedRuns(MissedRunPolicy::skip(60));
+        $scheduler = $h->scheduler($schedule);
+        $h->state->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $oldest = new DateTimeImmutable('2026-03-01T12:01:00Z');
+        $owner = $h->locks->tryAcquire('gouveatech-scheduler:m#' . ($oldest->getTimestamp() * 1_000_000), 60);
+        self::assertNotNull($owner);
+
+        $blocked = $scheduler->runDue();
+        self::assertTrue($blocked->lockBlocked);
+        self::assertSame('2026-03-01T12:00:00+00:00', $h->state->get('m')?->cursor?->format('c'));
+        self::assertSame(['m 12:08', 'm 12:09'], $this->runs);
+
+        self::assertTrue($owner->release());
+        $scheduler->runDue();
+        self::assertSame('2026-03-01T12:09:00+00:00', $h->state->get('m')->cursor->format('c'));
+        self::assertSame(['m 12:08', 'm 12:09'], $this->runs, 'later handled occurrences are not repeated after the gap is skipped');
+    }
+
+    public function testOverlappingOutOfOrderCompletionKeepsTheEarlierGapRecoverable(): void
+    {
+        $h = new Harness('2026-03-01T12:00:05Z');
+        $h->state->advance('overlap', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $schedule = new Schedule();
+        $nestedRan = false;
+        $schedule->call('overlap', function (TaskContext $context) use (&$nestedRan): void {
+            if (!$nestedRan && $context->occurrence->format('s') === '01') {
+                $nestedRan = true;
+                $this->nestedScheduler?->runDue();
+            }
+            $this->runs[] = 'overlap ' . $context->occurrence->format('H:i:s');
+        })->every(1)->allowOverlapping(60)->missedRuns(MissedRunPolicy::catchUp(10, 60));
+        $scheduler = $h->scheduler($schedule);
+        $this->nestedScheduler = $h->scheduler($schedule);
+
+        $scheduler->runDue();
+
+        self::assertSame(5, count($this->runs));
+        $times = array_map(static fn (string $run): string => substr($run, -8), $this->runs);
+        sort($times);
+        self::assertSame(['12:00:01', '12:00:02', '12:00:03', '12:00:04', '12:00:05'], $times);
+        self::assertSame('2026-03-01T12:00:05+00:00', $h->state->get('overlap')?->cursor?->format('c'));
+    }
+
+    public function testOverlappingLedgerRecoversCursorAfterProcessDiesBetweenMarkerAndAdvance(): void
+    {
+        $state = new InMemoryStateStore();
+        $h = new Harness('2026-03-01T12:00:02Z', state: $state);
+        $state->advance('overlap', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        self::assertTrue($state->markHandled('overlap', new DateTimeImmutable('2026-03-01T12:00:01Z'), TaskStatus::SUCCEEDED));
+        self::assertTrue($state->markHandled('overlap', new DateTimeImmutable('2026-03-01T12:00:02Z'), TaskStatus::SUCCEEDED));
+        $schedule = new Schedule();
+        $schedule->call('overlap', $this->recorder('overlap'))->every(1)->allowOverlapping(60)->missedRuns(MissedRunPolicy::catchUp(5, 60));
+
+        $report = $h->scheduler($schedule)->runDue();
+
+        self::assertSame([], $report->records);
+        self::assertSame([], $this->runs);
+        self::assertSame('2026-03-01T12:00:02+00:00', $h->state->get('overlap')?->cursor?->format('c'));
+    }
+
+    public function testOverlappingLedgerPrunesRowsLeftBehindAfterCursorAdvance(): void
+    {
+        $state = new InMemoryStateStore();
+        $cursor = new DateTimeImmutable('2026-03-01T12:00:01Z');
+        $h = new Harness('2026-03-01T12:00:01Z', state: $state);
+        $state->advance('overlap', $cursor);
+        self::assertTrue($state->markHandled('overlap', $cursor, TaskStatus::SUCCEEDED));
+        $schedule = new Schedule();
+        $schedule->call('overlap', $this->recorder('overlap'))->every(1)->allowOverlapping(60);
+
+        $h->scheduler($schedule)->runDue();
+
+        self::assertFalse($state->isHandled('overlap', $cursor));
+        self::assertSame([], $this->runs);
     }
 
     public function testFailureKeepsOnlyTheExceptionClass(): void
@@ -302,6 +484,7 @@ final class SchedulerTest extends TestCase
 
         self::assertNotNull($stolen, 'another owner could take the expired lock');
         self::assertTrue($report->records[0]->lockLost);
+        self::assertSame('2026-03-01T11:59:30+00:00', $h->state->get('slow')?->cursor?->format('c'), 'a lost lease does not claim a terminal occurrence');
         self::assertSame(1, $h->observer->count(SchedulerEventType::LOCK_LOST));
         self::assertNull($locks->tryAcquire('gouveatech-scheduler:slow', 60), 'the new owner still holds its lock');
         self::assertTrue($stolen->release());

@@ -30,7 +30,9 @@ final class ZoneDay
     {
         $begin = $dayWall - 86_400;
         $transitions = $zone->getTransitions($begin, $dayWall + 2 * 86_400);
-        if ($transitions === []) {
+        // DateTimeZone::getTransitions() returns false for a fixed-offset zone (for
+        // example, one constructed directly with "+02:00"), not an empty array.
+        if (self::hasNoTransitions($transitions)) {
             $offset = LocalTime::offsetAt($dayWall, $zone);
 
             return new self([[$begin, $offset]], $offset, $offset, $offset);
@@ -39,9 +41,20 @@ final class ZoneDay
         foreach ($transitions as $index => $transition) {
             $changes[] = [$index === 0 ? $begin : $transition['ts'], $transition['offset']];
         }
+        if ($changes === []) {
+            $offset = LocalTime::offsetAt($dayWall, $zone);
+
+            return new self([[$begin, $offset]], $offset, $offset, $offset);
+        }
         $offsets = array_column($changes, 1);
 
         return new self($changes, count($changes) === 1 ? $changes[0][1] : null, min($offsets), max($offsets));
+    }
+
+    private static function hasNoTransitions(mixed $transitions): bool
+    {
+        // PHP returns false for fixed-offset DateTimeZone instances, although PHPStan's stub types this as an array.
+        return $transitions === false || $transitions === [];
     }
 
     public function offsetAt(int $instant): int

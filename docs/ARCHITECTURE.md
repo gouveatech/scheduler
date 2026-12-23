@@ -18,6 +18,7 @@ The scheduler decides **when** a task occurrence is due, makes sure concurrent s
 | Clock | `Contract\ClockInterface`: `Clock\SystemClock` (UTC), `Clock\ManualClock` (tests) |
 | Lock | `Contract\TaskLockProviderInterface`, `TaskLockInterface`: `Lock\CacheLockProvider` over `gouveatech/cache` `LockManager` |
 | State | `Contract\TaskStateStoreInterface`: `Store\PdoSchedulerStore`, `Store\InMemoryStateStore` |
+| Occurrence ledger | `Contract\OccurrenceLedgerInterface`: built-in stores keep terminal occurrences until the cursor passes them |
 | ExecutionHistory | `Contract\ExecutionHistoryInterface`: `Store\PdoSchedulerStore`, `Store\InMemoryExecutionHistory` |
 | ExecutionPolicy | `Task\MissedRunPolicy`, `Time\AmbiguousTimePolicy`, `Time\NonexistentTimePolicy`, overlap (`withoutOverlapping` / `allowOverlapping`), `SchedulerOptions` |
 | SchedulerObserver | `Contract\SchedulerObserverInterface`, `Event\SchedulerEvent`, `SchedulerEventType` |
@@ -47,9 +48,10 @@ All instants are `DateTimeImmutable`; the store keeps microseconds in UTC. Cron 
 
 1. Load the unit's cursor. On first sight the cursor is set to `now - firstRunLookbackSeconds` (60 s) and persisted, so a newly deployed task runs the occurrence of the current minute but nothing older.
 2. If the clock is behind the cursor, do nothing and emit `scheduler.clock.behind` once.
-3. Plan the occurrences in `(cursor, now]` with the missed-run policy (bounded counting; skipped ranges are recorded once, with a count capped at 1000).
-4. For each occurrence: take the lock, re-read the state under the lock (paused, or the cursor already past the occurrence means another instance ran it), run, **advance the cursor while still holding the lock**, release, record the last run and the history.
-5. Stop after `maxRunsPerTick` (100) runs; the rest waits for the next tick.
+3. Plan the occurrences in `(cursor, now]` with the missed-run policy. Skips are processed in chunks bounded by `skippedCountCap` (1000 by default); remaining skips and runs wait for later ticks.
+4. Before a skipped range moves the cursor, acquire the unit lock or the relevant occurrence locks. A held lock leaves that occurrence pending.
+5. For each run: take the lock, re-read state under the lock, run, confirm lease ownership, and then move the cursor while still holding the lock. For `allowOverlapping`, terminal occurrences are recorded in the ledger and the cursor moves only across a contiguous handled prefix.
+6. Stop after `maxRunsPerTick` (100) runs; the rest waits for the next tick. Unit order rotates by minute bucket across fresh `scheduler:run` processes and by tick within a persistent worker, so one backlogged unit cannot monopolize repeated budgets.
 
 The cursor is advanced before the lock is released. A regression test proves that releasing first lets another instance repeat the occurrence (found with six real processes during development).
 
@@ -57,6 +59,7 @@ The cursor is advanced before the lock is released. A regression test proves tha
 
 - `withoutOverlapping()` (default): one lock per unit (`prefix:unit`). A run of the task never overlaps another run of the same task and tenant while the lock is held, and a held lock blocks the unit's later occurrences for that tick.
 - `allowOverlapping()`: one lock per occurrence (`prefix:unit#occurrence`). Different occurrences may run in parallel; the same occurrence does not.
+- `allowOverlapping()` requires a state store implementing `OccurrenceLedgerInterface`. The ledger retains later completions until earlier occurrences finish or are skipped, so a process crash cannot make an out-of-order cursor jump lose the earlier occurrence. The built-in PDO and in-memory stores implement it.
 - Manual runs (`runNow`, `scheduler:run --task`) take the unit lock without overlap, or a unique manual lock, and never move the cursor.
 - Locks come from `gouveatech/cache`: `ArrayLockBackend` (one process), `FileLockBackend` (processes on one host), `PdoLockBackend` (SQLite on one host, MySQL across hosts), `RedisLockBackend` (across hosts). Cache 0.1.0 has no PostgreSQL lock backend: with PostgreSQL state use Redis or MySQL locks.
 - Release and renewal are owner-checked by Cache: a lock taken by another owner after expiry is never released. Lock tokens never appear in events, logs or records.
@@ -64,21 +67,21 @@ The cursor is advanced before the lock is released. A regression test proves tha
 
 ### Delivery
 
-At least once per occurrence, never exactly once. An occurrence that completed and moved the cursor is not run again by instances sharing the state. An occurrence interrupted by a crash, a lost lock or a store failure between the run and the cursor update can run again. Tasks must be idempotent. Queue dispatches carry `idempotencyKey = occurrenceKey()` (`gts1-` + 48 hex characters, derived from task, tenant and occurrence), so Queues can collapse duplicates of the enqueue; that is not idempotency of the handler's own effects.
+At least once per occurrence, never exactly once. An occurrence that completed and was confirmed under its lease is not run again by instances sharing the built-in state. An occurrence interrupted by a crash, a lost lease, or a store failure before its terminal marker can run again. A task effect followed by lease loss may therefore be repeated. Tasks must be idempotent. Queue dispatches carry `idempotencyKey = occurrenceKey()` (`gts1-` + 48 hex characters, derived from task, tenant and occurrence), so Queues can collapse duplicates of the enqueue; that is not idempotency of the handler's own effects.
 
 ### Missed runs
 
 | Policy | Behaviour | Bound |
 |---|---|---|
-| `skip(tolerance = 120, maxRuns = 10)` (default) | runs occurrences at most `tolerance` s late, skips older ones (recorded once) | `maxRuns` per tick |
-| `latest()` | runs only the most recent due occurrence, skips the rest | 1 per tick |
+| `skip(tolerance = 120, maxRuns = 10)` (default) | runs occurrences at most `tolerance` s late, skips older ones in bounded chunks | `maxRuns` per tick |
+| `latest()` | runs only the most recent due occurrence after older skips have been handled in bounded chunks | 1 per tick |
 | `catchUp(maxRuns = 10, maxAge = 86400)` | runs pending occurrences oldest first if at most `maxAge` s old | `maxRuns` per tick |
 
 After a restart the cursor continues from the store: with persistent state nothing finished is repeated and missed occurrences follow the policy. With in-memory state a restart starts from the first-run lookback. If the clock jumps forward the gap is treated as missed occurrences; if it jumps back nothing runs until it passes the cursor again.
 
 ## Stores
 
-`PdoSchedulerStore` implements state and history over SQLite, MySQL 8.4 and PostgreSQL 17 (`initializeSchema: true` creates two tables with the configured prefix). The cursor update is a conditional upsert that never moves backwards; it is atomic per row on the three dialects. Transient errors (deadlock, busy, serialization) are retried; a lost connection is rebuilt once per operation through the connection factory closure. A lost connection is recognised by SQLSTATE class 08, PostgreSQL 57P01–57P03, MySQL 2002/2006/2013, or, when the driver reports only a generic HY000 (pdo_pgsql after `pg_terminate_backend`), by a `SELECT 1` probe on the same connection; an error on a connection that still answers is reported, not retried. The retried operations are monotonic upserts, so repeating one is harmless; at worst a history record is written twice. Error messages carry only the SQLSTATE: never the DSN, SQL or exception message.
+`PdoSchedulerStore` implements state, history and the occurrence ledger over SQLite, MySQL 8.4 and PostgreSQL 17 (`initializeSchema: true` creates three tables with the configured prefix). The cursor update is a conditional upsert that never moves backwards; it is atomic per row on the three dialects. Idempotent operations retry transient errors (deadlock, busy, serialization); a lost connection is rebuilt once through the connection factory closure. A lost connection is recognised by SQLSTATE class 08, PostgreSQL 57P01–57P03, MySQL 2002/2006/2013, or, when pdo_pgsql reports generic HY000, by a `SELECT 1` probe on the same connection. Operations inside a caller-owned transaction are never retried, probed or reconnected. History insertion is attempted once because replay after an uncertain insert could duplicate a record; a failed write may leave history uncertain, while state and ledger determine scheduling. Error messages carry only the SQLSTATE: never the DSN, SQL or exception message.
 
 History is limited to `retention` records per unit (default 100). Records are strict JSON (8 KiB, depth 4) and are validated when read; rows that fail validation are ignored and nothing is unserialized.
 
@@ -112,6 +115,7 @@ These are examples; the package never installs or changes system services or cro
 
 - Exactly-once is not provided; tasks must be idempotent.
 - Locks are leases; a task that blocks longer than its lock without renewing can overlap a takeover.
+- With `allowOverlapping()`, terminal markers after an unfinished earlier occurrence stay in the ledger until that gap closes. A permanently active gap can grow this correctness table; history retention does not cap it.
 - No PostgreSQL lock backend in Cache 0.1.0; no Redis Cluster testing.
 - Planning uses the scheduler host's clock; hosts must be synchronised (NTP). A host whose clock is behind does nothing until it catches up.
 - No sub-minute cron; use `every(seconds)` for that.

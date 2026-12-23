@@ -103,6 +103,46 @@ trait ProcessScenarios
         self::assertCount(2, Processes::events($this->logFile, 'start'), 'and never a third time');
     }
 
+    public function testKilledEarlierOccurrenceDoesNotLoseTheGapAfterLaterOverlappingRunsFinish(): void
+    {
+        $prefix = $this->prepare();
+        $now = '2026-03-01T12:00:05Z';
+        $common = ['GTS_NOW' => $now, 'GTS_EVERY' => '1', 'GTS_LOOKBACK' => '5', 'GTS_ALLOW_OVERLAP' => '1', 'GTS_LOCK_SECONDS' => '3'];
+        $setup = Processes::start(['scheduler:status'], $this->env($prefix, $common), $this->dir);
+        self::assertSame(0, Processes::wait($setup, 60.0), Processes::read($setup['err']));
+
+        $victim = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '60000']), $this->dir);
+        Processes::waitUntil(fn (): bool => count(Processes::events($this->logFile, 'start')) === 1, 60.0, 'the first overlapping occurrence to start');
+        $parallel = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
+        self::assertSame(0, Processes::wait($parallel, 60.0), Processes::read($parallel['out']) . Processes::read($parallel['err']));
+        self::assertCount(4, Processes::events($this->logFile, 'end'), 'later occurrences finish while the oldest occurrence is still active');
+
+        Processes::kill($victim);
+        $killedAt = microtime(true);
+        usleep((int) max(0, (3.5 - (microtime(true) - $killedAt)) * 1_000_000));
+        $recovery = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
+        self::assertSame(0, Processes::wait($recovery, 60.0), Processes::read($recovery['out']) . Processes::read($recovery['err']));
+
+        $starts = Processes::events($this->logFile, 'start');
+        self::assertCount(6, $starts, 'the oldest occurrence is recovered once and the four later occurrences are not repeated');
+        $counts = [];
+        foreach ($starts as $entry) {
+            $occurrence = self::text($entry['occurrence'] ?? null);
+            $counts[$occurrence] = ($counts[$occurrence] ?? 0) + 1;
+        }
+        ksort($counts);
+        self::assertSame([
+            '1772366401' => 2,
+            '1772366402' => 1,
+            '1772366403' => 1,
+            '1772366404' => 1,
+            '1772366405' => 1,
+        ], $counts);
+        $after = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
+        self::assertSame(0, Processes::wait($after, 60.0), Processes::read($after['out']) . Processes::read($after['err']));
+        self::assertCount(6, Processes::events($this->logFile, 'start'), 'the contiguous cursor prevents a later repeat');
+    }
+
     public function testALeaseLostWithoutRenewalIsReportedAndNeverReleasesTheNewOwnersLock(): void
     {
         $prefix = $this->prepare();

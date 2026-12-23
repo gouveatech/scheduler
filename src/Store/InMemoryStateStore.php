@@ -6,18 +6,24 @@ namespace GouveaTech\Scheduler\Store;
 
 use DateTimeImmutable;
 use GouveaTech\Scheduler\Contract\TaskStateStoreInterface;
+use GouveaTech\Scheduler\Contract\OccurrenceLedgerInterface;
 use GouveaTech\Scheduler\Execution\ExecutionRecord;
 use GouveaTech\Scheduler\Execution\TaskState;
+use GouveaTech\Scheduler\Execution\TaskStatus;
+use GouveaTech\Scheduler\Internal\Micro;
 
 /**
  * Volatile state for one process: lost when the process ends and invisible to other processes. Fine for tests and
  * for a single scheduler:work process that may forget its cursors on restart (they are rebuilt from the
  * first-run lookback); never a distributed guarantee.
  */
-final class InMemoryStateStore implements TaskStateStoreInterface
+final class InMemoryStateStore implements TaskStateStoreInterface, OccurrenceLedgerInterface
 {
     /** @var array<string, TaskState> */
     private array $states = [];
+
+    /** @var array<string, array<int, TaskStatus>> */
+    private array $handled = [];
 
     public function get(string $unitKey): ?TaskState
     {
@@ -50,6 +56,35 @@ final class InMemoryStateStore implements TaskStateStoreInterface
     public function all(): array
     {
         return $this->states;
+    }
+
+    public function isHandled(string $unitKey, DateTimeImmutable $occurrence): bool
+    {
+        return isset($this->handled[$unitKey][Micro::of($occurrence)]);
+    }
+
+    public function markHandled(string $unitKey, DateTimeImmutable $occurrence, TaskStatus $status): bool
+    {
+        $micro = Micro::of($occurrence);
+        if (isset($this->handled[$unitKey][$micro])) {
+            return false;
+        }
+        $this->handled[$unitKey][$micro] = $status;
+
+        return true;
+    }
+
+    public function pruneHandledThrough(string $unitKey, DateTimeImmutable $occurrence): void
+    {
+        $through = Micro::of($occurrence);
+        foreach ($this->handled[$unitKey] ?? [] as $micro => $_status) {
+            if ($micro <= $through) {
+                unset($this->handled[$unitKey][$micro]);
+            }
+        }
+        if (($this->handled[$unitKey] ?? []) === []) {
+            unset($this->handled[$unitKey]);
+        }
     }
 
     public function sharedAcrossProcesses(): bool

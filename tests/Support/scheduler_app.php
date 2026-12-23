@@ -17,6 +17,8 @@ declare(strict_types=1);
  *   GTS_START_AT_MS   wait until this Unix time in ms before starting, so processes overlap
  *   GTS_TENANTS       tenant count for the per-tenant task
  *   GTS_EVERY         interval in seconds for the "tick" task (0: the task is not declared)
+ *   GTS_LOOKBACK      first-sight lookback seconds, for bounded adversarial tests
+ *   GTS_ALLOW_OVERLAP use occurrence locks for the "tick" task when set to 1
  *   GTS_MYSQL_DSN / GTS_MYSQL_USER / GTS_MYSQL_PASSWORD, GTS_PGSQL_DSN / ..., GTS_REDIS_HOST / GTS_REDIS_PORT
  */
 
@@ -145,16 +147,24 @@ if ($tenants > 0) {
 }
 $every = max(0, $int('GTS_EVERY', 0));
 if ($every > 0) {
-    $schedule->call('tick', $task)->every($every)->withoutOverlapping($lockSeconds)->missedRuns(MissedRunPolicy::catchUp(5, 60));
+    $tick = $schedule->call('tick', $task)->every($every);
+    if ($env('GTS_ALLOW_OVERLAP') === '1') {
+        $tick->allowOverlapping($lockSeconds);
+    } else {
+        $tick->withoutOverlapping($lockSeconds);
+    }
+    $tick->missedRuns(MissedRunPolicy::catchUp(5, 60));
 }
 
 $now = $env('GTS_NOW');
 $clock = $now === '' ? new SystemClock() : new ManualClock($now);
 
-$factory = static function () use ($schedule, $storeConnection, $prefix, $backend, $clock): Scheduler {
+$lookback = max(0, min(86_400, $int('GTS_LOOKBACK', 60)));
+$factory = static function () use ($schedule, $storeConnection, $prefix, $backend, $clock, $lookback): Scheduler {
     $store = new PdoSchedulerStore($storeConnection, $prefix, 100, true);
 
-    return new Scheduler($schedule->registry(), $store, $store, new CacheLockProvider(new LockManager($backend)), new TaskRunner(), $clock, new SchedulerOptions(null, lockPrefix: 'gts-' . str_replace('_', '-', rtrim($prefix, '_'))));
+    return new Scheduler($schedule->registry(), $store, $store, new CacheLockProvider(new LockManager($backend)), new TaskRunner(), $clock,
+        new SchedulerOptions(null, firstRunLookbackSeconds: $lookback, lockPrefix: 'gts-' . str_replace('_', '-', rtrim($prefix, '_'))));
 };
 
 $registry = new CommandRegistry();

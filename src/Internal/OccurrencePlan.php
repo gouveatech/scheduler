@@ -18,6 +18,8 @@ final class OccurrencePlan
         public readonly ?DateTimeImmutable $skippedUntil = null,
         public readonly bool $clockBehind = false,
         public readonly bool $morePending = false,
+        /** @var list<DateTimeImmutable> */
+        public readonly array $skippedOccurrences = [],
     ) {
     }
 }

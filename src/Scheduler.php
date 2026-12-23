@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use GouveaTech\Scheduler\Clock\SystemClock;
 use GouveaTech\Scheduler\Contract\ClockInterface;
 use GouveaTech\Scheduler\Contract\ExecutionHistoryInterface;
+use GouveaTech\Scheduler\Contract\OccurrenceLedgerInterface;
 use GouveaTech\Scheduler\Contract\SchedulerObserverInterface;
 use GouveaTech\Scheduler\Contract\SleeperInterface;
 use GouveaTech\Scheduler\Contract\TaskLockInterface;
@@ -35,12 +36,10 @@ use Throwable;
 /**
  * Runs the tasks of a registry when they are due.
  *
- * For every unit (task × tenant) the state store keeps a cursor: the last occurrence handled. A tick plans the
- * occurrences in (cursor, now] under the task's missed-run policy, then, for each one to run: takes the unit lock
- * (or the occurrence lock when overlapping is allowed), re-reads the state under the lock, runs the task, and only
- * then moves the cursor. The guarantee is at-least-once per planned occurrence within the policy, with overlap
- * prevention, not exactly-once: a process that dies after running a task and before moving the cursor makes the
- * occurrence run again once its lock expires, if the policy still allows it.
+ * For every unit (task × tenant) the state store keeps a cursor: the last contiguous occurrence handled. A tick
+ * plans occurrences in (cursor, now] under the missed-run policy, takes the unit or occurrence lock, re-reads state,
+ * runs the task and confirms its lease before moving state. Overlapping runs use an occurrence ledger to keep later
+ * completions behind earlier gaps. Delivery remains at-least-once, not exactly-once.
  */
 final class Scheduler
 {
@@ -50,6 +49,10 @@ final class Scheduler
 
     /** @var array<string, int> unit key => occurrence (µs) whose held lock was already recorded by this process */
     private array $lockNoticed = [];
+
+    private ?int $runDueBucket = null;
+
+    private int $runDueSequence = 0;
 
     /** @var array<string, true> units whose backward clock was already reported by this process */
     private array $clockNoticed = [];
@@ -111,9 +114,31 @@ final class Scheduler
         $deferred = false;
         $lockBlocked = false;
 
-        foreach ($this->registry->units() as $unit) {
+        $units = $this->registry->units();
+        $unitCount = count($units);
+        if ($unitCount > 1) {
+            // scheduler:run is commonly a fresh process on each cron tick. The time bucket rotates those processes;
+            // a per-instance sequence also rotates rapid ticks inside scheduler:work.
+            // Fresh scheduler:run processes commonly start once per minute. Use that cadence directly so custom
+            // maxIdleSeconds values cannot alias successive cron invocations to the same rotation slot.
+            $bucket = intdiv($now->getTimestamp(), 60);
+            if ($bucket !== $this->runDueBucket) {
+                $this->runDueBucket = $bucket;
+                $this->runDueSequence = 0;
+            }
+            $rotation = (($bucket % $unitCount) + $unitCount + $this->runDueSequence++) % $unitCount;
+            $units = array_map(
+                static fn (int $offset): TaskUnit => $units[($rotation + $offset) % $unitCount],
+                range(0, $unitCount - 1),
+            );
+        }
+
+        foreach ($units as $unit) {
             if (!$unit->task->enabled) {
                 continue;
+            }
+            if (!$unit->task->preventOverlap && !($this->state instanceof OccurrenceLedgerInterface)) {
+                throw new InvalidScheduleException('Tasks using allowOverlapping require a state store with an occurrence ledger.');
             }
             if ($token->isRequested() || $budget <= 0) {
                 $deferred = true;
@@ -132,6 +157,11 @@ final class Scheduler
                     $cursor = $this->state->get($unit->key)->cursor ?? $cursor;
                 }
             }
+            if (!$unit->task->preventOverlap) {
+                // Recover a terminal ledger write if the previous process died before advancing the cursor.
+                $this->advanceHandledPrefix($unit, $now, $this->state);
+                $cursor = $this->state->get($unit->key)->cursor ?? $cursor;
+            }
             $plan = $this->planner->plan($unit->task->trigger, $unit->task->missedRunPolicy(), $cursor, $now);
             if ($plan->clockBehind) {
                 if (!isset($this->clockNoticed[$unit->key])) {
@@ -143,23 +173,17 @@ final class Scheduler
             unset($this->clockNoticed[$unit->key]);
             $deferred = $deferred || $plan->morePending;
 
-            if ($plan->skippedUntil !== null && $plan->skippedFrom !== null && $this->state->advance($unit->key, $plan->skippedUntil)) {
-                $record = new ExecutionRecord(
-                    $unit->key,
-                    $unit->task->id,
-                    $unit->tenant?->key(),
-                    TaskStatus::SKIPPED,
-                    $plan->skippedUntil,
-                    $now,
-                    $now,
-                    $this->options->runnerId,
-                    skippedCount: $plan->skippedCount,
-                    skippedCountCapped: $plan->skippedCapped,
-                    skippedFrom: $plan->skippedFrom,
-                );
-                $this->history->record($record);
-                $records[] = $record;
-                $this->emit(SchedulerEvent::fromRecord(SchedulerEventType::TASK_SKIPPED, $record, $now));
+            if ($plan->skippedOccurrences !== []) {
+                $skipped = $this->skip($unit, $plan->skippedOccurrences, $plan->skippedCapped, $now);
+                $lockBlocked = $lockBlocked || $skipped['blocked'];
+                $deferred = $deferred || $skipped['blocked'];
+                $record = $skipped['record'];
+                if ($record !== null) {
+                    $records[] = $record;
+                }
+                if ($skipped['blocked'] && $unit->task->preventOverlap) {
+                    continue;
+                }
             }
 
             foreach ($plan->run as $occurrence) {
@@ -277,12 +301,18 @@ final class Scheduler
             if (!$unit->task->enabled) {
                 continue;
             }
+            if (!$unit->task->preventOverlap && !($this->state instanceof OccurrenceLedgerInterface)) {
+                throw new InvalidScheduleException('Tasks using allowOverlapping require a state store with an occurrence ledger.');
+            }
             $state = $this->state->get($unit->key);
             if ($state !== null && $state->paused) {
                 continue;
             }
             $plan = $this->planner->plan($unit->task->trigger, $unit->task->missedRunPolicy(), $state?->cursor, $now);
             foreach ($plan->run as $occurrence) {
+                if ($this->state instanceof OccurrenceLedgerInterface && $this->state->isHandled($unit->key, $occurrence)) {
+                    continue;
+                }
                 $due[] = new DueOccurrence($unit, $occurrence);
             }
         }
@@ -417,6 +447,9 @@ final class Scheduler
                 if ($fresh !== null && $fresh->cursor !== null && $fresh->cursor >= $occurrence) {
                     return ['elsewhere', null];
                 }
+                if ($this->state instanceof OccurrenceLedgerInterface && $this->state->isHandled($unit->key, $occurrence)) {
+                    return ['elsewhere', null];
+                }
             }
 
             $startedAt = $this->clock->now();
@@ -442,10 +475,20 @@ final class Scheduler
 
             $result = $this->runner->run($task->action, $context);
 
-            // Move the cursor while still holding the lock: released first, another instance could take the lock,
-            // read the old cursor and run the same occurrence again.
-            if (!$manual) {
-                $this->state->advance($unit->key, $occurrence);
+            // Confirm ownership before claiming a terminal result. A lease lost during handler execution leaves the
+            // occurrence recoverable after expiry, with the documented at-least-once effect semantics.
+            if (!$context->renewLock()) {
+                $context->markLockLost();
+            }
+            if (!$manual && !$context->isLockLost()) {
+                if (!$task->preventOverlap && $this->state instanceof OccurrenceLedgerInterface) {
+                    $this->state->markHandled($unit->key, $occurrence, $result->status);
+                    $this->advanceHandledPrefix($unit, $this->clock->now(), $this->state);
+                } else {
+                    // Move the cursor while still holding the lock: released first, another instance could take the
+                    // lock, read the old cursor and run the same occurrence again.
+                    $this->state->advance($unit->key, $occurrence);
+                }
             }
             $released = true;
             if (!$this->release($lock)) {
@@ -504,13 +547,12 @@ final class Scheduler
 
     private function waitMilliseconds(TickReport $report): int
     {
-        if ($report->deferred) {
-            return 200;
-        }
         $now = $this->clock->now();
         $wait = $this->options->maxIdleSeconds * 1_000;
         if ($report->lockBlocked) {
             $wait = min($wait, $this->options->lockRetrySeconds * 1_000);
+        } elseif ($report->deferred) {
+            return 200;
         }
         foreach ($this->status() as $status) {
             $next = $status->nextRun;
@@ -529,6 +571,122 @@ final class Scheduler
         }
 
         return $wait;
+    }
+
+    /**
+     * @param list<DateTimeImmutable> $occurrences
+     * @return array{record: ExecutionRecord|null, blocked: bool}
+     */
+    private function skip(TaskUnit $unit, array $occurrences, bool $capped, DateTimeImmutable $now): array
+    {
+        $ledger = !$unit->task->preventOverlap && $this->state instanceof OccurrenceLedgerInterface ? $this->state : null;
+        $toSkip = $ledger === null ? $occurrences : array_values(array_filter(
+            $occurrences,
+            fn (DateTimeImmutable $occurrence): bool => !$ledger->isHandled($unit->key, $occurrence),
+        ));
+        if ($toSkip === []) {
+            return ['record' => null, 'blocked' => false];
+        }
+
+        $unitLock = null;
+        try {
+            if ($unit->task->preventOverlap) {
+                try {
+                    $unitLock = $this->locks->acquire($this->options->lockPrefix . ':' . $unit->key, $unit->task->lockSeconds);
+                } catch (Throwable) {
+                    $unitLock = null;
+                }
+                if ($unitLock === null || !$this->renew($unitLock, $unit->task->lockSeconds)) {
+                    return ['record' => null, 'blocked' => true];
+                }
+            }
+
+            $newlySkipped = [];
+            $blocked = false;
+            if ($ledger !== null) {
+                foreach ($toSkip as $occurrence) {
+                    $occurrenceLock = null;
+                    try {
+                        $occurrenceLock = $this->locks->acquire($this->options->lockPrefix . ':' . $unit->key . '#' . Micro::of($occurrence), $unit->task->lockSeconds);
+                    } catch (Throwable) {
+                        $occurrenceLock = null;
+                    }
+                    if ($occurrenceLock === null || !$this->renew($occurrenceLock, $unit->task->lockSeconds)) {
+                        $blocked = true;
+                        if ($occurrenceLock !== null) {
+                            $this->release($occurrenceLock);
+                        }
+                        break;
+                    }
+                    try {
+                        if ($ledger->markHandled($unit->key, $occurrence, TaskStatus::SKIPPED)) {
+                            $newlySkipped[] = $occurrence;
+                        }
+                    } finally {
+                        $this->release($occurrenceLock);
+                    }
+                }
+                $this->advanceHandledPrefix($unit, $now, $ledger);
+            } elseif ($this->state->advance($unit->key, $toSkip[count($toSkip) - 1])) {
+                $newlySkipped = $toSkip;
+            }
+            $record = null;
+            if ($newlySkipped !== []) {
+                $record = new ExecutionRecord(
+                    $unit->key,
+                    $unit->task->id,
+                    $unit->tenant?->key(),
+                    TaskStatus::SKIPPED,
+                    $newlySkipped[count($newlySkipped) - 1],
+                    $now,
+                    $now,
+                    $this->options->runnerId,
+                    skippedCount: count($newlySkipped),
+                    skippedCountCapped: $capped,
+                    skippedFrom: $newlySkipped[0],
+                );
+                $this->history->record($record);
+                $this->emit(SchedulerEvent::fromRecord(SchedulerEventType::TASK_SKIPPED, $record, $now));
+            }
+
+            return ['record' => $record, 'blocked' => $blocked];
+        } finally {
+            if ($unitLock !== null) {
+                $this->release($unitLock);
+            }
+        }
+    }
+
+    private function renew(TaskLockInterface $lock, int $seconds): bool
+    {
+        try {
+            return $lock->renew($seconds);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function advanceHandledPrefix(TaskUnit $unit, DateTimeImmutable $now, OccurrenceLedgerInterface $ledger): void
+    {
+        $cursor = $this->state->get($unit->key)?->cursor;
+        if ($cursor === null) {
+            return;
+        }
+        // A prior process may have advanced the cursor and died before pruning. Rows at or behind the
+        // durable cursor can never be needed for recovery, so prune them on every overlapping tick.
+        $ledger->pruneHandledThrough($unit->key, $cursor);
+        $original = $cursor;
+        $limit = $this->options->skippedCountCap + $this->options->maxRunsPerTick + 1;
+        for ($checked = 0; $checked < $limit; $checked++) {
+            $next = $unit->task->trigger->nextAfter($cursor);
+            if ($next === null || $next > $now || !$ledger->isHandled($unit->key, $next)) {
+                break;
+            }
+            $cursor = $next;
+        }
+        if ($cursor > $original && $this->state->advance($unit->key, $cursor)) {
+            $ledger->pruneHandledThrough($unit->key, $cursor);
+        }
     }
 
     private function emit(SchedulerEvent $event): void

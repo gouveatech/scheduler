@@ -48,7 +48,8 @@ final class CronTrigger implements TriggerInterface
         for ($i = 0; $i < self::HORIZON_DAYS; $i++, $day += 86_400) {
             [$year, $month] = self::ym($day);
             if (!$this->cron->matchesMonth($month)) {
-                $day = gmmktime(0, 0, 0, $month + 1, 1, $year) - 86_400; // the loop adds the day back
+                $day = (new DateTimeImmutable('@' . $day))->setTimezone(new DateTimeZone('UTC'))
+                    ->modify('first day of next month')->getTimestamp() - 86_400; // the loop adds the day back
                 continue;
             }
             $best = $this->bestOnDay($day, $limit, true);
@@ -62,12 +63,13 @@ final class CronTrigger implements TriggerInterface
 
     public function previousAtOrBefore(DateTimeImmutable $at): ?DateTimeImmutable
     {
-        $limit = $at->getTimestamp();
+        $limit = min($at->getTimestamp(), self::MAX_TIMESTAMP);
         $day = LocalTime::dayOf(LocalTime::wallOf($limit, $this->zone));
         for ($i = 0; $i < self::HORIZON_DAYS; $i++, $day -= 86_400) {
             [$year, $month] = self::ym($day);
             if (!$this->cron->matchesMonth($month)) {
-                $day = gmmktime(0, 0, 0, $month, 1, $year); // the loop subtracts a day: last day of the previous month
+                $day = (new DateTimeImmutable('@' . $day))->setTimezone(new DateTimeZone('UTC'))
+                    ->modify('first day of this month')->getTimestamp(); // the loop subtracts a day
                 continue;
             }
             $best = $this->bestOnDay($day, $limit, false);

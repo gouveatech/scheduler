@@ -98,6 +98,23 @@ trait StoreConformance
         self::assertSame('b', $store->recent(null, 1)[0]->unitKey);
     }
 
+    public function testOccurrenceLedgerIsIdempotentAndHistoryUnitKeysStayCaseSensitive(): void
+    {
+        $store = $this->store('gts_case_');
+        $at = new DateTimeImmutable('2026-03-01T12:00:00Z');
+        self::assertTrue($store->markHandled('task@t:Acme', $at, TaskStatus::SUCCEEDED));
+        self::assertFalse($store->markHandled('task@t:Acme', $at, TaskStatus::FAILED));
+        self::assertTrue($store->isHandled('task@t:Acme', $at));
+        self::assertFalse($store->isHandled('task@t:acme', $at));
+        $store->pruneHandledThrough('task@t:Acme', $at);
+        self::assertFalse($store->isHandled('task@t:Acme', $at));
+
+        $store->record(self::record('task@t:Acme', '2026-03-01T12:00:00Z'));
+        $store->record(self::record('task@t:acme', '2026-03-01T12:01:00Z'));
+        self::assertSame(['task@t:Acme'], array_map(static fn (ExecutionRecord $record): string => $record->unitKey, $store->recent('task@t:Acme')));
+        self::assertSame(['task@t:acme'], array_map(static fn (ExecutionRecord $record): string => $record->unitKey, $store->recent('task@t:acme')));
+    }
+
     public function testTamperedRowsAreIgnoredAndNeverUnserialized(): void
     {
         $store = $this->store('gts_tamper_');

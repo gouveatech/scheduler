@@ -33,61 +33,59 @@ final class OccurrencePlanner
             if ($latest === null || $latest <= $low) {
                 return new OccurrencePlan();
             }
-            [$count, $capped, $from, $until] = $this->countSkipped($trigger, $low, Micro::minusOne($latest));
+            [$skipped, $capped] = $this->skippedOccurrences($trigger, $low, Micro::minusOne($latest));
 
-            return new OccurrencePlan([$latest], $count, $capped, $from, $until);
+            return new OccurrencePlan(
+                run: $capped ? [] : [$latest],
+                skippedCount: count($skipped),
+                skippedCapped: $capped,
+                skippedFrom: $skipped[0] ?? null,
+                skippedUntil: $skipped[count($skipped) - 1] ?? null,
+                morePending: $capped,
+                skippedOccurrences: $skipped,
+            );
         }
 
         // SKIP and CATCH_UP: occurrences older than the window are skipped; the rest run oldest first, maxRuns at a time.
         $threshold = Micro::minusOne(Micro::addSeconds($now, -$policy->windowSeconds));
-        $count = 0;
+        $skipped = [];
         $capped = false;
-        $from = null;
-        $until = null;
         if ($threshold > $low) {
-            [$count, $capped, $from, $until] = $this->countSkipped($trigger, $low, $threshold);
+            [$skipped, $capped] = $this->skippedOccurrences($trigger, $low, $threshold);
             $low = $threshold;
         }
         $run = [];
         $next = $trigger->nextAfter($low);
-        while ($next !== null && $next <= $now && count($run) < $policy->maxRuns) {
+        while (!$capped && $next !== null && $next <= $now && count($run) < $policy->maxRuns) {
             $run[] = $next;
             $next = $trigger->nextAfter($next);
         }
 
-        return new OccurrencePlan($run, $count, $capped, $from, $until, false, $next !== null && $next <= $now);
+        return new OccurrencePlan(
+            run: $run,
+            skippedCount: count($skipped),
+            skippedCapped: $capped,
+            skippedFrom: $skipped[0] ?? null,
+            skippedUntil: $skipped[count($skipped) - 1] ?? null,
+            morePending: $capped || ($next !== null && $next <= $now),
+            skippedOccurrences: $skipped,
+        );
     }
 
     /**
-     * Occurrences in ($low, $high]: how many (up to the cap), the first and the last.
+     * Occurrences in ($low, $high], bounded by the skipped-count cap.
      *
-     * @return array{int, bool, ?DateTimeImmutable, ?DateTimeImmutable}
+     * @return array{list<DateTimeImmutable>, bool}
      */
-    private function countSkipped(TriggerInterface $trigger, DateTimeImmutable $low, DateTimeImmutable $high): array
+    private function skippedOccurrences(TriggerInterface $trigger, DateTimeImmutable $low, DateTimeImmutable $high): array
     {
-        $first = $trigger->nextAfter($low);
-        if ($first === null || $first > $high) {
-            return [0, false, null, null];
-        }
-        $last = $trigger->previousAtOrBefore($high);
-        if ($last === null || $last < $first) {
-            $last = $first;
-        }
-        $count = 1;
-        $capped = false;
-        $cursor = $first;
-        while ($cursor < $last) {
-            if ($count >= $this->skippedCountCap) {
-                $capped = true;
-                break;
-            }
-            $cursor = $trigger->nextAfter($cursor);
-            if ($cursor === null || $cursor > $last) {
-                break;
-            }
-            $count++;
+        $skipped = [];
+        $next = $trigger->nextAfter($low);
+        while ($next !== null && $next <= $high && count($skipped) < $this->skippedCountCap) {
+            $skipped[] = $next;
+            $next = $trigger->nextAfter($next);
         }
 
-        return [$count, $capped, $first, $last];
+        return [$skipped, $next !== null && $next <= $high];
     }
 }

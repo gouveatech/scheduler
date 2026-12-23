@@ -191,6 +191,25 @@ final class CronTriggerTest extends TestCase
         self::assertInstant('2026-03-01T03:15:00Z', self::trigger('0 9 * * *', 'Asia/Kathmandu')->nextAfter(self::utc('2026-03-01T00:00:00Z')));
     }
 
+    public function testFixedOffsetZoneObjectResolvesWithoutTransitions(): void
+    {
+        $trigger = new CronTrigger(CronExpression::parse('0 9 * * *'), new DateTimeZone('+05:30'));
+        self::assertInstant('2026-03-01T03:30:00Z', $trigger->nextAfter(self::utc('2026-03-01T00:00:00Z')));
+    }
+
+    public function testMonthSkippingPreservesYearsBelowOneHundred(): void
+    {
+        $trigger = self::trigger('@yearly');
+        self::assertInstant('0002-01-01T00:00:00Z', $trigger->nextAfter(self::utc('0001-01-01T00:00:00Z')));
+        self::assertInstant('0001-01-01T00:00:00Z', $trigger->previousAtOrBefore(self::utc('0001-06-01T00:00:00Z')));
+    }
+
+    public function testPreviousOccurrenceStopsAtTheSupportedYearLimit(): void
+    {
+        $at = self::utc('9999-12-31T23:59:59Z')->modify('+2 days');
+        self::assertInstant('9999-01-01T00:00:00Z', self::trigger('@yearly')->previousAtOrBefore($at));
+    }
+
     public function testSearchesAreBoundedAndFast(): void
     {
         $trigger = self::trigger('*/7 1-3 * * *', 'America/New_York', AmbiguousTimePolicy::BOTH);

@@ -7,11 +7,13 @@ namespace GouveaTech\Scheduler\Store;
 use Closure;
 use DateTimeImmutable;
 use GouveaTech\Scheduler\Contract\ExecutionHistoryInterface;
+use GouveaTech\Scheduler\Contract\OccurrenceLedgerInterface;
 use GouveaTech\Scheduler\Contract\TaskStateStoreInterface;
 use GouveaTech\Scheduler\Exception\InvalidScheduleException;
 use GouveaTech\Scheduler\Exception\StoreException;
 use GouveaTech\Scheduler\Execution\ExecutionRecord;
 use GouveaTech\Scheduler\Execution\TaskState;
+use GouveaTech\Scheduler\Execution\TaskStatus;
 use GouveaTech\Scheduler\Internal\Micro;
 use PDO;
 use PDOException;
@@ -26,10 +28,11 @@ use PDOStatement;
  * - Records are plain JSON rebuilt field by field (ExecutionRecord::fromJson): nothing is unserialized. A record
  *   that fails validation is ignored by reads, so a tampered row can neither inject objects nor block scheduling.
  * - History keeps at most $retention records per unit; older ones are deleted on write.
- * - Transient errors (busy database, deadlock, lock wait, serialization failure) are retried three times. Give a
- *   factory closure instead of a PDO to reconnect after a lost connection; errors never include the DSN.
+ * - Idempotent operations retry transient errors (busy database, deadlock, lock wait, serialization failure). A
+ *   factory closure reconnects after a lost connection; caller transactions and history writes are not replayed.
+ *   Errors never include the DSN.
  */
-final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHistoryInterface
+final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHistoryInterface, OccurrenceLedgerInterface
 {
     private ?PDO $pdo = null;
 
@@ -39,6 +42,8 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
     private readonly string $state;
 
     private readonly string $history;
+
+    private readonly string $occurrence;
 
     private ?string $driver = null;
 
@@ -61,6 +66,7 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
         }
         $this->state = $prefix . 'state';
         $this->history = $prefix . 'history';
+        $this->occurrence = $prefix . 'occurrences';
         if ($connection instanceof PDO) {
             $this->factory = null;
             $this->pdo = $this->prepareConnection($connection);
@@ -72,7 +78,7 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
         }
     }
 
-    /** Create the two tables and the history index if they do not exist. */
+    /** Create the state, history and occurrence-ledger tables and the history index if they do not exist. */
     public function createSchema(): void
     {
         $this->attempt(function (PDO $pdo): void {
@@ -83,6 +89,8 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
                 $pdo->exec('CREATE TABLE IF NOT EXISTS ' . $this->history . ' (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, '
                     . 'unit_key VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, status VARCHAR(32) NOT NULL, occurrence_us BIGINT NOT NULL, '
                     . 'record TEXT NOT NULL, INDEX ' . $this->history . '_unit (unit_key, id)) ENGINE=InnoDB');
+                $pdo->exec('CREATE TABLE IF NOT EXISTS ' . $this->occurrence . ' (unit_key VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, '
+                    . 'occurrence_us BIGINT NOT NULL, status VARCHAR(32) NOT NULL, PRIMARY KEY (unit_key, occurrence_us)) ENGINE=InnoDB');
 
                 return;
             }
@@ -92,6 +100,8 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
             $pdo->exec('CREATE TABLE IF NOT EXISTS ' . $this->history . ' (' . $id . ', unit_key VARCHAR(255) NOT NULL, status VARCHAR(32) NOT NULL, '
                 . 'occurrence_us BIGINT NOT NULL, record TEXT NOT NULL)');
             $pdo->exec('CREATE INDEX IF NOT EXISTS ' . $this->history . '_unit ON ' . $this->history . ' (unit_key, id)');
+            $pdo->exec('CREATE TABLE IF NOT EXISTS ' . $this->occurrence . ' (unit_key VARCHAR(255) NOT NULL, occurrence_us BIGINT NOT NULL, '
+                . 'status VARCHAR(32) NOT NULL, PRIMARY KEY (unit_key, occurrence_us))');
         });
     }
 
@@ -154,6 +164,7 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
 
     public function record(ExecutionRecord $record): void
     {
+        // History is not safe to replay after an uncertain insert: a second insert would duplicate the same event.
         $this->attempt(function (PDO $pdo) use ($record): void {
             $this->run($pdo, 'INSERT INTO ' . $this->history . ' (unit_key, status, occurrence_us, record) VALUES (?, ?, ?, ?)', [
                 $record->unitKey,
@@ -165,6 +176,35 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
             if ($boundary !== false && $boundary !== null) {
                 $this->run($pdo, 'DELETE FROM ' . $this->history . ' WHERE unit_key = ? AND id <= ?', [$record->unitKey, $this->integer($boundary)]);
             }
+        }, retrySafe: false);
+    }
+
+    public function isHandled(string $unitKey, DateTimeImmutable $occurrence): bool
+    {
+        return $this->attempt(function (PDO $pdo) use ($unitKey, $occurrence): bool {
+            return $this->run($pdo, 'SELECT 1 FROM ' . $this->occurrence . ' WHERE unit_key = ? AND occurrence_us = ?',
+                [$unitKey, Micro::of($occurrence)])->fetchColumn() !== false;
+        });
+    }
+
+    public function markHandled(string $unitKey, DateTimeImmutable $occurrence, TaskStatus $status): bool
+    {
+        $micro = Micro::of($occurrence);
+
+        return $this->attempt(function (PDO $pdo) use ($unitKey, $micro, $status): bool {
+            $sql = $this->driver($pdo) === 'mysql'
+                ? 'INSERT IGNORE INTO ' . $this->occurrence . ' (unit_key, occurrence_us, status) VALUES (?, ?, ?)'
+                : 'INSERT INTO ' . $this->occurrence . ' (unit_key, occurrence_us, status) VALUES (?, ?, ?) ON CONFLICT (unit_key, occurrence_us) DO NOTHING';
+
+            return $this->run($pdo, $sql, [$unitKey, $micro, $status->value])->rowCount() > 0;
+        });
+    }
+
+    public function pruneHandledThrough(string $unitKey, DateTimeImmutable $occurrence): void
+    {
+        $this->attempt(function (PDO $pdo) use ($unitKey, $occurrence): void {
+            $this->run($pdo, 'DELETE FROM ' . $this->occurrence . ' WHERE unit_key = ? AND occurrence_us <= ?',
+                [$unitKey, Micro::of($occurrence)]);
         });
     }
 
@@ -269,13 +309,36 @@ final class PdoSchedulerStore implements TaskStateStoreInterface, ExecutionHisto
      *
      * @return T
      */
-    private function attempt(Closure $operation): mixed
+    private function attempt(Closure $operation, bool $retrySafe = true): mixed
     {
         $reconnected = false;
         for ($try = 1; ; $try++) {
+            $pdo = null;
+            $callerTransaction = null;
             try {
-                return $operation($this->connection());
+                $pdo = $this->connection();
+                $callerTransaction = $pdo->inTransaction();
+                return $operation($pdo);
             } catch (PDOException $error) {
+                if ($pdo === null) {
+                    throw new StoreException('The scheduler store failed (SQLSTATE ' . $this->sqlState($error) . ').');
+                }
+                // inTransaction() runs before the closure, so an exception here cannot mean the closure's write
+                // applied. A dead connection can still be replaced safely for retry-safe operations.
+                if ($callerTransaction === null) {
+                    if ($retrySafe && $this->factory !== null && !$reconnected && ($this->isDisconnect($error) || !$this->isAlive())) {
+                        $reconnected = true;
+                        $this->pdo = null;
+                        continue;
+                    }
+
+                    throw new StoreException('The scheduler store failed (SQLSTATE ' . $this->sqlState($error) . ').');
+                }
+                // Never probe, reconnect or replay inside a transaction owned by the caller. In PostgreSQL a failed
+                // statement aborts that transaction; a SELECT 1 probe would hide the original error and escape it.
+                if ($callerTransaction || !$retrySafe) {
+                    throw new StoreException('The scheduler store failed (SQLSTATE ' . $this->sqlState($error) . ').');
+                }
                 if ($this->isTransient($error) && $try < 4) {
                     usleep(25_000 * $try);
                     continue;
