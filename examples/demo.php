@@ -25,7 +25,13 @@ use GouveaTech\Scheduler\Task\MissedRunPolicy;
 use GouveaTech\Scheduler\Task\TaskTenant;
 use GouveaTech\Scheduler\Time\AmbiguousTimePolicy;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+// From a clone (vendor/ inside the package) or from an installed package (vendor/gouveatech/scheduler/examples).
+foreach ([dirname(__DIR__) . '/vendor/autoload.php', dirname(__DIR__, 3) . '/autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
 
 $work = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'gouveatech-scheduler-demo-' . bin2hex(random_bytes(4));
 mkdir($work, 0o700, true);

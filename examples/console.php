@@ -25,7 +25,13 @@ use GouveaTech\Scheduler\Schedule;
 use GouveaTech\Scheduler\Scheduler;
 use GouveaTech\Scheduler\Store\PdoSchedulerStore;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+// From a clone (vendor/ inside the package) or from an installed package (vendor/gouveatech/scheduler/examples).
+foreach ([dirname(__DIR__) . '/vendor/autoload.php', dirname(__DIR__, 3) . '/autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
 
 $data = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'gouveatech-scheduler-example';
 if (!is_dir($data)) {
