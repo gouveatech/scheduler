@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 — unreleased (candidate)
+## 0.1.0 — 2026-12-24
 
-Candidate under independent audit; not tagged or published.
+First stable release. Independent audit GT-FRAMEWORK-046; occurrence ledger bound and independent review in GT-FRAMEWORK-051. See [docs/RELEASE-NOTES-v0.1.0.md](docs/RELEASE-NOTES-v0.1.0.md).
 
 - Added `Schedule`, `TaskBuilder`, `ScheduledTask` and `TaskRegistry` with validated task IDs, tenants, payloads and configuration.
 - Added a strict five-field cron parser with macros and documented day-of-month/day-of-week semantics; impossible dates are rejected.

@@ -2,7 +2,7 @@
 
 Cron and interval task scheduler for the GouveaTech PHP Framework: five-field cron, calendar helpers, run-once and absolute intervals, time windows, IANA time zones with explicit daylight-saving rules, overlap locks through `gouveatech/cache`, bounded missed-run policies, a persistent state and history store, tenant and Core scope isolation, optional dispatch to `gouveatech/queues`, and console commands.
 
-PHP 8.1–8.5. MIT licence. Version 0.1.0 is a candidate under independent audit: it is not tagged or published yet.
+PHP 8.1–8.5. MIT licence. Version 0.1.0 is the first stable release ([release notes](docs/RELEASE-NOTES-v0.1.0.md)).
 
 ```text
 composer require gouveatech/scheduler
