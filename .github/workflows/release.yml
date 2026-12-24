@@ -18,7 +18,24 @@ jobs:
     outputs:
       release_sha: ${{ steps.verify.outputs.release_sha }}
     steps:
+      - name: Stop when the release is already published
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Publication happens once. Later commits on main (test or documentation changes) must not re-verify the
+          # immutable tag against a newer tree or fail the workflow.
+          if gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release v0.1.0 already exists; nothing to verify or publish.'
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check out the commit that passed CI
+        if: steps.existing.outputs.published == 'false'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
@@ -26,6 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify the annotated release tag and the audited package contents
+        if: steps.existing.outputs.published == 'false'
         id: verify
         env:
           APPROVED_SHA: 97e3537605d5cab86297710c678389fe9709a516
@@ -48,6 +66,7 @@ jobs:
           echo "release_sha=$tag_commit" >> "$GITHUB_OUTPUT"
 
       - name: Build the release archive and SHA-256 checksum
+        if: steps.existing.outputs.published == 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -56,6 +75,7 @@ jobs:
           sha256sum "$archive" > "$archive.sha256"
 
       - name: Publish the release once with the repository token
+        if: steps.existing.outputs.published == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
