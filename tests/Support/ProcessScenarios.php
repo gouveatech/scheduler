@@ -111,7 +111,9 @@ trait ProcessScenarios
         $setup = Processes::start(['scheduler:status'], $this->env($prefix, $common), $this->dir);
         self::assertSame(0, Processes::wait($setup, 60.0), Processes::read($setup['err']));
 
-        $victim = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '60000']), $this->dir);
+        // The live owner renews its 3 s lease, so a slow runner cannot let it expire before the kill; once killed,
+        // the lease expires within 3 s.
+        $victim = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '60000', 'GTS_RENEW_MS' => '500']), $this->dir);
         Processes::waitUntil(fn (): bool => count(Processes::events($this->logFile, 'start')) === 1, 60.0, 'the first overlapping occurrence to start');
         $parallel = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
         self::assertSame(0, Processes::wait($parallel, 60.0), Processes::read($parallel['out']) . Processes::read($parallel['err']));
@@ -150,7 +152,9 @@ trait ProcessScenarios
         $setup = Processes::start(['scheduler:status'], $this->env($prefix, $common), $this->dir);
         self::assertSame(0, Processes::wait($setup, 60.0), Processes::read($setup['err']));
 
-        $victim = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '60000']), $this->dir);
+        // The live owner renews its 3 s lease, so a slow runner cannot let it expire before the kill; once killed,
+        // the lease expires within 3 s.
+        $victim = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '60000', 'GTS_RENEW_MS' => '500']), $this->dir);
         Processes::waitUntil(fn (): bool => count(Processes::events($this->logFile, 'start')) === 1, 60.0, 'the oldest overlapping occurrence to start');
         $parallel = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
         self::assertSame(0, Processes::wait($parallel, 60.0), Processes::read($parallel['out']) . Processes::read($parallel['err']));
