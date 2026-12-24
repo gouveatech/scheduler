@@ -1,6 +1,6 @@
 name: Published package regression
 
-# Runs the audited test suite of the immutable v0.1.0 tag against gouveatech/scheduler 0.1.0 as distributed by
+# Runs the audited test suite (tag v0.1.0, two process scenarios stabilised at TESTS_SHA) against gouveatech/scheduler 0.1.0 as distributed by
 # Packagist (vendor/), never against the repository sources.
 on:
   push:
@@ -13,6 +13,9 @@ permissions:
 env:
   RELEASE_TAG: v0.1.0
   RELEASE_SHA: 1562ebcdab10048af95cac6291775e429bfc7a52
+  # The tests of the tag, with two process scenarios stabilised after release (GT-FRAMEWORK-051). The verification
+  # step proves that this commit's src, examples and composer.json are identical to the tag.
+  TESTS_SHA: 6d8f0fbd825ff4d9f095d8c226f2cd7acbfab71c
 
 jobs:
   published-suite:
@@ -25,11 +28,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         php: ['8.1', '8.2', '8.3', '8.4', '8.5']
     steps:
-      - name: Check out the tests of the release tag
+      - name: Check out the release tag history and the pinned test suite
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/v0.1.0
+          ref: ${{ env.TESTS_SHA }}
           path: release
+          fetch-depth: 0
           persist-credentials: false
       - name: Set up PHP
         uses: shivammathur/setup-php@v2
@@ -74,11 +78,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C release rev-parse 'HEAD^{commit}')" = "$RELEASE_SHA"
+          test "$(git -C release cat-file -t "refs/tags/${RELEASE_TAG}")" = tag
+          test "$(git -C release rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "$RELEASE_SHA"
+          test "$(git -C release rev-parse 'HEAD^{commit}')" = "$TESTS_SHA"
+          git -C release merge-base --is-ancestor "$RELEASE_SHA" "$TESTS_SHA"
+          git -C release diff --exit-code "$RELEASE_SHA" "$TESTS_SHA" -- src examples composer.json
           cd consumer
           php -r '$l = json_decode(file_get_contents("composer.lock"), true); foreach ($l["packages"] as $p) { if ($p["name"] === "gouveatech/scheduler") { echo $p["version"], " ", $p["source"]["reference"], " ", $p["dist"]["reference"], PHP_EOL; exit($p["version"] === "v0.1.0" && $p["source"]["reference"] === getenv("RELEASE_SHA") && $p["dist"]["reference"] === getenv("RELEASE_SHA") ? 0 : 1); } } exit(1);'
           mkdir ../archive
-          git -C ../release archive --format=tar HEAD | tar -x -C ../archive
+          git -C ../release archive --format=tar "$RELEASE_SHA" | tar -x -C ../archive
           diff -r ../archive vendor/gouveatech/scheduler
       - name: Run the release suite against the published package
         shell: bash
@@ -138,11 +146,12 @@ jobs:
       GTS_REDIS_HOST: 127.0.0.1
       GTS_REDIS_PORT: '6379'
     steps:
-      - name: Check out the tests of the release tag
+      - name: Check out the release tag history and the pinned test suite
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/v0.1.0
+          ref: ${{ env.TESTS_SHA }}
           path: release
+          fetch-depth: 0
           persist-credentials: false
       - name: Set up PHP
         uses: shivammathur/setup-php@v2
@@ -183,7 +192,15 @@ jobs:
           composer update --no-interaction --no-progress --prefer-dist
           composer validate --strict
           php -r '$l = json_decode(file_get_contents("composer.lock"), true); foreach ($l["packages"] as $p) { if ($p["name"] === "gouveatech/scheduler") { exit($p["source"]["reference"] === getenv("RELEASE_SHA") && $p["dist"]["reference"] === getenv("RELEASE_SHA") ? 0 : 1); } } exit(1);'
-          diff -r ../release/src vendor/gouveatech/scheduler/src
+          cd ..
+          test "$(git -C release cat-file -t "refs/tags/${RELEASE_TAG}")" = tag
+          test "$(git -C release rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "$RELEASE_SHA"
+          test "$(git -C release rev-parse 'HEAD^{commit}')" = "$TESTS_SHA"
+          git -C release merge-base --is-ancestor "$RELEASE_SHA" "$TESTS_SHA"
+          git -C release diff --exit-code "$RELEASE_SHA" "$TESTS_SHA" -- src examples composer.json
+          mkdir archive
+          git -C release archive --format=tar "$RELEASE_SHA" | tar -x -C archive
+          diff -r archive consumer/vendor/gouveatech/scheduler
       - name: Run the unit and real-process suite against the published package
         run: cd consumer && vendor/bin/phpunit --configuration phpunit.xml.dist --fail-on-skipped
       - name: Run the real-service suite against the published package
