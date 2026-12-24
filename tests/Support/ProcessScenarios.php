@@ -143,6 +143,51 @@ trait ProcessScenarios
         self::assertCount(6, Processes::events($this->logFile, 'start'), 'the contiguous cursor prevents a later repeat');
     }
 
+    public function testAnOverlappingUnitStalledBehindALiveEarlierProcessIsReportedAndLosesNothing(): void
+    {
+        $prefix = $this->prepare();
+        $common = ['GTS_NOW' => '2026-03-01T12:00:08Z', 'GTS_EVERY' => '1', 'GTS_LOOKBACK' => '8', 'GTS_ALLOW_OVERLAP' => '1', 'GTS_LOCK_SECONDS' => '3', 'GTS_LEDGER_LIMIT' => '5'];
+        $setup = Processes::start(['scheduler:status'], $this->env($prefix, $common), $this->dir);
+        self::assertSame(0, Processes::wait($setup, 60.0), Processes::read($setup['err']));
+
+        $victim = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '60000']), $this->dir);
+        Processes::waitUntil(fn (): bool => count(Processes::events($this->logFile, 'start')) === 1, 60.0, 'the oldest overlapping occurrence to start');
+        $parallel = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
+        self::assertSame(0, Processes::wait($parallel, 60.0), Processes::read($parallel['out']) . Processes::read($parallel['err']));
+        self::assertCount(4, Processes::events($this->logFile, 'end'), 'the four later occurrences of the first batch ran beside the live one');
+        $stalled = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
+        self::assertSame(0, Processes::wait($stalled, 60.0), Processes::read($stalled['out']) . Processes::read($stalled['err']));
+        self::assertStringContainsString('Held back: tick', Processes::read($stalled['err']), 'the held unit is reported, not silently idle');
+        self::assertCount(4, Processes::events($this->logFile, 'end'), 'nothing past the batch runs while the oldest occurrence is unresolved');
+
+        Processes::kill($victim);
+        $killedAt = microtime(true);
+        usleep((int) max(0, (3.5 - (microtime(true) - $killedAt)) * 1_000_000));
+        for ($wave = 0; $wave < 6; $wave++) {
+            $recovery = Processes::start(['scheduler:run'], $this->env($prefix, $common + ['GTS_SLEEP_MS' => '50']), $this->dir);
+            self::assertSame(0, Processes::wait($recovery, 60.0), Processes::read($recovery['out']) . Processes::read($recovery['err']));
+            if (str_contains(Processes::read($recovery['out']), 'Nothing due.')) {
+                break;
+            }
+        }
+        $counts = [];
+        foreach (Processes::events($this->logFile, 'start') as $entry) {
+            $occurrence = self::text($entry['occurrence'] ?? null);
+            $counts[$occurrence] = ($counts[$occurrence] ?? 0) + 1;
+        }
+        ksort($counts);
+        self::assertSame([
+            '1772366401' => 2,
+            '1772366402' => 1,
+            '1772366403' => 1,
+            '1772366404' => 1,
+            '1772366405' => 1,
+            '1772366406' => 1,
+            '1772366407' => 1,
+            '1772366408' => 1,
+        ], $counts, 'the killed occurrence is recovered once; held occurrences run once; none lost or repeated');
+    }
+
     public function testALeaseLostWithoutRenewalIsReportedAndNeverReleasesTheNewOwnersLock(): void
     {
         $prefix = $this->prepare();

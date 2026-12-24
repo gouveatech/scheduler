@@ -26,7 +26,7 @@ final class LoggerObserver implements SchedulerObserverInterface
             SchedulerEventType::TASK_STARTED, SchedulerEventType::TASK_COMPLETED, SchedulerEventType::TASK_DISPATCHED => LogLevel::INFO,
             SchedulerEventType::SCHEDULER_STARTED, SchedulerEventType::SCHEDULER_STOPPED => LogLevel::INFO,
             SchedulerEventType::TASK_SKIPPED, SchedulerEventType::OCCURRENCE_RECOVERED, SchedulerEventType::LOCK_UNAVAILABLE => LogLevel::NOTICE,
-            SchedulerEventType::LOCK_LOST, SchedulerEventType::CLOCK_BEHIND => LogLevel::WARNING,
+            SchedulerEventType::LOCK_LOST, SchedulerEventType::CLOCK_BEHIND, SchedulerEventType::LEDGER_BACKPRESSURE => LogLevel::WARNING,
             SchedulerEventType::TASK_FAILED, SchedulerEventType::STORE_UNAVAILABLE => LogLevel::ERROR,
             SchedulerEventType::ISOLATION_BREACH => LogLevel::CRITICAL,
         };

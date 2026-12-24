@@ -12,5 +12,6 @@ Candidate under independent audit; not tagged or published.
 - Added `PdoSchedulerStore` (SQLite, MySQL, PostgreSQL) with monotonic cursor upserts, transient-error retries, reconnection through a factory and bounded history; in-memory stores for tests.
 - Added `TaskRunner` with handler registries, a PSR-11 resolver, middlewares and isolation guards; tenant and Core scope integrations; queue dispatch with an occurrence idempotency key.
 - Added structured scheduler events with PSR-3 and PSR-14 observers.
+- Bounded the occurrence ledger of `allowOverlapping()` tasks with `SchedulerOptions::$occurrenceLedgerLimit` (default 1000): behind an unresolved earlier occurrence, later occurrences wait instead of accumulating markers, reported by `TickReport::$ledgerHeld`, `scheduler:run` and the `scheduler.ledger.backpressure` event.
 - Added `scheduler:run`, `scheduler:work`, `scheduler:list`, `scheduler:next`, `scheduler:status`, `scheduler:pause` and `scheduler:resume` console commands with signal and stop-file shutdown.
 - Added unit, real-process and real-service tests (SQLite, MySQL 8.4, PostgreSQL 17, Redis 7.4) on PHP 8.1–8.5, Ubuntu and Windows.

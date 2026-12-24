@@ -6,7 +6,7 @@ Read [../ARCHITECTURE.md](../ARCHITECTURE.md) and [../THREAT-MODEL.md](../THREAT
 
 1. A tick handles an occurrence in this order: lock, re-read state under the lock, run, advance the cursor, release, record. Never release before the cursor moves.
 2. Cursors never move backwards (conditional upsert in every dialect).
-3. Every planning loop, search and policy is bounded (`maxRunsPerTick`, `maxRuns`, `maxAge`, skipped-count cap, search horizon, year 9999).
+3. Every planning loop, search and policy is bounded (`maxRunsPerTick`, `maxRuns`, `maxAge`, skipped-count cap, occurrence ledger limit, search horizon, year 9999). Never free ledger space by deleting markers ahead of the cursor: hold occurrences back instead.
 4. Locks are released and renewed only by their owner; failures are reported as *lock lost*, never forced.
 5. Nothing from the store, history or arguments is executed, unserialized or passed to a shell.
 6. Events, logs and records carry no payloads, messages, DSNs, SQL or lock tokens.

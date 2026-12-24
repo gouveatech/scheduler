@@ -39,7 +39,7 @@
 
 - At-least-once, not exactly-once: a crash after task effects and before terminal state is committed can repeat the occurrence. Tasks must be idempotent.
 - A task that blocks longer than its lock without renewing can overlap a takeover by another instance.
-- A long-lived earlier overlapping occurrence retains later terminal markers; a permanently open gap can grow the ledger until the occurrence finishes or is skipped.
+- A long-lived earlier overlapping occurrence holds its unit at the occurrence ledger limit (bounded storage; later occurrences wait and the scheduler emits `scheduler.ledger.backpressure`). Whoever can keep that occurrence's lease alive can stall the unit; this is reported, not hidden.
 - Database or lock-backend administrators can pause, skip or block tasks.
 - In-memory state and array locks give no cross-process guarantee; `Scheduler::guarantees()` reports this.
 - The stop file must be writable only by the service account: anyone who can create it can stop the loop.

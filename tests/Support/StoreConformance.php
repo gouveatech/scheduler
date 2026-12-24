@@ -5,11 +5,16 @@ declare(strict_types=1);
 namespace GouveaTech\Scheduler\Tests\Support;
 
 use DateTimeImmutable;
+use GouveaTech\Scheduler\Event\SchedulerEventType;
 use GouveaTech\Scheduler\Execution\ExecutionRecord;
+use GouveaTech\Scheduler\Execution\TaskContext;
 use GouveaTech\Scheduler\Execution\TaskState;
 use GouveaTech\Scheduler\Execution\TaskStatus;
 use GouveaTech\Scheduler\Exception\StoreException;
+use GouveaTech\Scheduler\Schedule;
+use GouveaTech\Scheduler\SchedulerOptions;
 use GouveaTech\Scheduler\Store\PdoSchedulerStore;
+use GouveaTech\Scheduler\Task\MissedRunPolicy;
 use PDO;
 
 /** The same store contract, run against every database: SQLite locally, MySQL 8.4 and PostgreSQL 17 in CI. */
@@ -113,6 +118,75 @@ trait StoreConformance
         $store->record(self::record('task@t:acme', '2026-03-01T12:01:00Z'));
         self::assertSame(['task@t:Acme'], array_map(static fn (ExecutionRecord $record): string => $record->unitKey, $store->recent('task@t:Acme')));
         self::assertSame(['task@t:acme'], array_map(static fn (ExecutionRecord $record): string => $record->unitKey, $store->recent('task@t:acme')));
+    }
+
+    public function testOccurrenceLedgerRowsStayBoundedBehindAPermanentGapAcrossRestarts(): void
+    {
+        $store = $this->store('gts_ledger_');
+        $store->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $harness = new Harness('2026-03-01T12:00:00Z', state: $store, history: $store);
+        /** @var list<int> $runs */
+        $runs = [];
+        $schedule = new Schedule();
+        $schedule->call('m', static function (TaskContext $context) use (&$runs): void {
+            $runs[] = $context->occurrence->getTimestamp();
+        })->every(1)->allowOverlapping(600)->missedRuns(MissedRunPolicy::skip(30, 5));
+        $options = new SchedulerOptions('ledger-a', skippedCountCap: 5_000, occurrenceLedgerLimit: 8);
+        $gap = $harness->locks->tryAcquire('gouveatech-scheduler:m#' . (1_772_366_401 * 1_000_000), 600);
+        self::assertNotNull($gap);
+        $rows = function (): int {
+            $statement = $this->pdo()->query("SELECT COUNT(*) FROM gts_ledger_occurrences WHERE unit_key = 'm'");
+            self::assertNotFalse($statement);
+
+            return (int) $statement->fetchColumn();
+        };
+
+        $scheduler = $harness->scheduler($schedule, options: $options);
+        $max = 0;
+        for ($tick = 0; $tick < 40; $tick++) {
+            $harness->clock->advance(7);
+            $report = $scheduler->runDue();
+            $max = max($max, $rows());
+        }
+        self::assertLessThanOrEqual(7, $max, 'at most the limit, minus the unresolved occurrence, in the real table');
+        self::assertGreaterThanOrEqual(4, $max);
+        $held = $rows();
+        self::assertSame(['m'], $report->ledgerHeld);
+        self::assertSame(1, $harness->observer->count(SchedulerEventType::LEDGER_BACKPRESSURE));
+        self::assertSame('2026-03-01T12:00:00+00:00', self::stateOf($store, 'm')->cursor?->format('c'));
+
+        // Restart: a new store object and scheduler over the same tables keep the bound and run nothing new.
+        $reopened = new PdoSchedulerStore($this->pdo(), 'gts_ledger_');
+        $restart = new Harness($harness->clock->now()->format('Y-m-d\TH:i:s.uP'), state: $reopened, history: $reopened, locks: $harness->locks);
+        $restarted = $restart->scheduler($schedule, options: new SchedulerOptions('ledger-b', skippedCountCap: 5_000, occurrenceLedgerLimit: 8));
+        $ran = count($runs);
+        self::assertSame(['m'], $restarted->runDue()->ledgerHeld);
+        self::assertSame($ran, count($runs));
+        self::assertSame($held, $rows());
+
+        self::assertTrue($gap->release());
+        $cursors = [];
+        for ($tick = 0; $tick < 100; $tick++) {
+            $report = $restarted->runDue();
+            self::assertLessThanOrEqual(8, $rows());
+            $cursors[] = self::stateOf($reopened, 'm')->cursor?->getTimestamp();
+            if ($report->ledgerHeld === [] && !$report->deferred) {
+                break;
+            }
+        }
+        $sorted = $cursors;
+        sort($sorted);
+        self::assertSame($sorted, $cursors, 'the cursor is monotonic');
+        self::assertSame($restart->clock->now()->getTimestamp(), self::stateOf($reopened, 'm')->cursor?->getTimestamp());
+        self::assertSame(array_values(array_unique($runs)), $runs, 'no occurrence ran twice');
+        $skipped = 0;
+        foreach ([...$harness->observer->events, ...$restart->observer->events] as $event) {
+            if ($event->type === SchedulerEventType::TASK_SKIPPED) {
+                $skipped += $event->count;
+            }
+        }
+        self::assertSame(40 * 7, $skipped + count($runs), 'every occurrence ran once or was recorded as skipped: none silently dropped');
+        self::assertSame(0, $rows());
     }
 
     public function testTamperedRowsAreIgnoredAndNeverUnserialized(): void

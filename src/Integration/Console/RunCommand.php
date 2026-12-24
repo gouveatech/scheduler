@@ -71,7 +71,10 @@ final class RunCommand implements CommandInterface
         foreach ($report->records as $record) {
             $output->writeLine(Format::record($record));
         }
-        if ($report->records === []) {
+        foreach ($report->ledgerHeld as $unitKey) {
+            $output->writeLine('Held back: ' . $unitKey . ' waits behind an earlier occurrence that is still unresolved (locked elsewhere).', OutputChannel::STDERR);
+        }
+        if ($report->records === [] && $report->ledgerHeld === []) {
             $output->writeLine('Nothing due.');
         }
 

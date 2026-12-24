@@ -15,6 +15,7 @@ enum SchedulerEventType: string
     case LOCK_LOST = 'scheduler.lock.lost';
     case OCCURRENCE_RECOVERED = 'scheduler.occurrence.recovered';
     case CLOCK_BEHIND = 'scheduler.clock.behind';
+    case LEDGER_BACKPRESSURE = 'scheduler.ledger.backpressure';
     case STORE_UNAVAILABLE = 'scheduler.store.unavailable';
     case ISOLATION_BREACH = 'scheduler.isolation.breach';
     case SCHEDULER_STARTED = 'scheduler.started';

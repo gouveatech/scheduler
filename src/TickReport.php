@@ -11,7 +11,10 @@ use GouveaTech\Scheduler\Execution\TaskStatus;
 /** What one scheduler tick did. */
 final class TickReport
 {
-    /** @param list<ExecutionRecord> $records */
+    /**
+     * @param list<ExecutionRecord> $records
+     * @param list<string> $ledgerHeld
+     */
     public function __construct(
         public readonly DateTimeImmutable $at,
         public readonly array $records,
@@ -19,6 +22,13 @@ final class TickReport
         public readonly bool $deferred = false,
         /** A due occurrence waits for a lock held by another owner. */
         public readonly bool $lockBlocked = false,
+        /**
+         * Units of allowOverlapping tasks whose due occurrences wait behind an unresolved earlier occurrence: the
+         * occurrence ledger limit was reached, the skipped range is capped and blocked, or nothing could run while
+         * that occurrence is locked elsewhere and more is due. Nothing was discarded. Another instance briefly
+         * holding the same range can make a unit appear here for one tick.
+         */
+        public readonly array $ledgerHeld = [],
     ) {
     }
 

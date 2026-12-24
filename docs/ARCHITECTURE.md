@@ -50,7 +50,7 @@ All instants are `DateTimeImmutable`; the store keeps microseconds in UTC. Cron 
 2. If the clock is behind the cursor, do nothing and emit `scheduler.clock.behind` once.
 3. Plan the occurrences in `(cursor, now]` with the missed-run policy. Skips are processed in chunks bounded by `skippedCountCap` (1000 by default); remaining skips and runs wait for later ticks.
 4. Before a skipped range moves the cursor, acquire the unit lock or the relevant occurrence locks. A held lock leaves that occurrence pending.
-5. For each run: take the lock, re-read state under the lock, run, confirm lease ownership, and then move the cursor while still holding the lock. For `allowOverlapping`, terminal occurrences are recorded in the ledger and the cursor moves only across a contiguous handled prefix.
+5. For each run: take the lock, re-read state under the lock, run, confirm lease ownership, and then move the cursor while still holding the lock. For `allowOverlapping`, terminal occurrences are recorded in the ledger and the cursor moves only across a contiguous handled prefix. A unit runs or marks only occurrences among the first `occurrenceLedgerLimit` after its durable cursor; the rest wait (backpressure).
 6. Stop after `maxRunsPerTick` (100) runs; the rest waits for the next tick. Unit order rotates by minute bucket across fresh `scheduler:run` processes and by tick within a persistent worker, so one backlogged unit cannot monopolize repeated budgets.
 
 The cursor is advanced before the lock is released. A regression test proves that releasing first lets another instance repeat the occurrence (found with six real processes during development).
@@ -60,6 +60,7 @@ The cursor is advanced before the lock is released. A regression test proves tha
 - `withoutOverlapping()` (default): one lock per unit (`prefix:unit`). A run of the task never overlaps another run of the same task and tenant while the lock is held, and a held lock blocks the unit's later occurrences for that tick.
 - `allowOverlapping()`: one lock per occurrence (`prefix:unit#occurrence`). Different occurrences may run in parallel; the same occurrence does not.
 - `allowOverlapping()` requires a state store implementing `OccurrenceLedgerInterface`. The ledger retains later completions until earlier occurrences finish or are skipped, so a process crash cannot make an out-of-order cursor jump lose the earlier occurrence. The built-in PDO and in-memory stores implement it.
+- The ledger is bounded per unit by `SchedulerOptions::$occurrenceLedgerLimit` (1 to 100 000, default 1000). Admission is checked against the cursor re-read from the store just before admitting (in the tick and in the skip step): the cursor only moves forward, so a stale reading can only be stricter, and every marker written by any process lies within the limit of the durable cursor. Markers at or behind the cursor are pruned on every overlapping tick. When the limit holds occurrences back, or a capped skipped range is blocked by the unresolved occurrence, the unit is listed in `TickReport::$ledgerHeld`, the tick counts as lock-blocked (the work loop waits `lockRetrySeconds`, it does not spin) and `scheduler.ledger.backpressure` is emitted when the unit becomes held (once per process, cursor and held episode), naming the unresolved occurrence. A unit is also held when nothing could run because the earliest occurrence is locked elsewhere while more is due. The ledger limit must be at least the `maxRuns` of every overlapping task; a smaller limit is rejected. Held occurrences stay pending; nothing is deleted to make room.
 - Manual runs (`runNow`, `scheduler:run --task`) take the unit lock without overlap, or a unique manual lock, and never move the cursor.
 - Locks come from `gouveatech/cache`: `ArrayLockBackend` (one process), `FileLockBackend` (processes on one host), `PdoLockBackend` (SQLite on one host, MySQL across hosts), `RedisLockBackend` (across hosts). Cache 0.1.0 has no PostgreSQL lock backend: with PostgreSQL state use Redis or MySQL locks.
 - Release and renewal are owner-checked by Cache: a lock taken by another owner after expiry is never released. Lock tokens never appear in events, logs or records.
@@ -95,7 +96,7 @@ Middlewares wrap the run: `Integration\Multitenant\TenantContextMiddleware` reso
 
 ## Observability
 
-Events (`SchedulerEventType`): `scheduler.task.started`, `.completed`, `.failed`, `.skipped`, `.dispatched`, `scheduler.lock.unavailable`, `scheduler.lock.lost`, `scheduler.occurrence.recovered`, `scheduler.clock.behind`, `scheduler.store.unavailable`, `scheduler.isolation.breach`, `scheduler.started` and `scheduler.stopped`. `SchedulerEvent::toArray()` carries IDs, occurrence, durations, counts and exception classes: never payloads, closures, lock tokens or messages. `Integration\Logging\LoggerObserver` (PSR-3) and `Integration\Events\EventDispatcherObserver` (PSR-14) are optional; an observer that throws is isolated and counted.
+Events (`SchedulerEventType`): `scheduler.task.started`, `.completed`, `.failed`, `.skipped`, `.dispatched`, `scheduler.lock.unavailable`, `scheduler.lock.lost`, `scheduler.occurrence.recovered`, `scheduler.clock.behind`, `scheduler.ledger.backpressure`, `scheduler.store.unavailable`, `scheduler.isolation.breach`, `scheduler.started` and `scheduler.stopped`. `SchedulerEvent::toArray()` carries IDs, occurrence, durations, counts and exception classes: never payloads, closures, lock tokens or messages. `Integration\Logging\LoggerObserver` (PSR-3) and `Integration\Events\EventDispatcherObserver` (PSR-14) are optional; an observer that throws is isolated and counted.
 
 ## The work loop
 
@@ -115,7 +116,7 @@ These are examples; the package never installs or changes system services or cro
 
 - Exactly-once is not provided; tasks must be idempotent.
 - Locks are leases; a task that blocks longer than its lock without renewing can overlap a takeover.
-- With `allowOverlapping()`, terminal markers after an unfinished earlier occurrence stay in the ledger until that gap closes. A permanently active gap can grow this correctness table; history retention does not cap it.
+- With `allowOverlapping()`, an earlier occurrence that never resolves (its owner keeps renewing the lease) holds the unit at the ledger limit: later occurrences wait and, under `skip` or `latest`, may age into skipped records once the gap closes. The table stays bounded; the unit's progress does not, by design, outrun the unresolved occurrence. Monitor `scheduler.ledger.backpressure`.
 - No PostgreSQL lock backend in Cache 0.1.0; no Redis Cluster testing.
 - Planning uses the scheduler host's clock; hosts must be synchronised (NTP). A host whose clock is behind does nothing until it catches up.
 - No sub-minute cron; use `every(seconds)` for that.

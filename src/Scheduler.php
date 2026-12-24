@@ -57,6 +57,14 @@ final class Scheduler
     /** @var array<string, true> units whose backward clock was already reported by this process */
     private array $clockNoticed = [];
 
+    /** @var array<string, int> unit key => cursor (µs) whose ledger backpressure was already reported by this process */
+    private array $ledgerNoticed = [];
+
+    /** @var array<string, array{int, DateTimeImmutable}> unit key => [cursor (µs), last admissible occurrence] */
+    private array $ledgerHorizons = [];
+
+    private bool $overlapValidated = false;
+
     /** @param list<SchedulerObserverInterface> $observers */
     public function __construct(
         private readonly TaskRegistry $registry,
@@ -108,11 +116,13 @@ final class Scheduler
     public function runDue(?StopToken $token = null): TickReport
     {
         $token ??= new StopToken();
+        $this->assertOverlapSupported();
         $now = $this->clock->now();
         $records = [];
         $budget = $this->options->maxRunsPerTick;
         $deferred = false;
         $lockBlocked = false;
+        $ledgerHeld = [];
 
         $units = $this->registry->units();
         $unitCount = count($units);
@@ -137,9 +147,6 @@ final class Scheduler
             if (!$unit->task->enabled) {
                 continue;
             }
-            if (!$unit->task->preventOverlap && !($this->state instanceof OccurrenceLedgerInterface)) {
-                throw new InvalidScheduleException('Tasks using allowOverlapping require a state store with an occurrence ledger.');
-            }
             if ($token->isRequested() || $budget <= 0) {
                 $deferred = true;
                 break;
@@ -157,7 +164,7 @@ final class Scheduler
                     $cursor = $this->state->get($unit->key)->cursor ?? $cursor;
                 }
             }
-            if (!$unit->task->preventOverlap) {
+            if (!$unit->task->preventOverlap && $this->state instanceof OccurrenceLedgerInterface) {
                 // Recover a terminal ledger write if the previous process died before advancing the cursor.
                 $this->advanceHandledPrefix($unit, $now, $this->state);
                 $cursor = $this->state->get($unit->key)->cursor ?? $cursor;
@@ -173,10 +180,14 @@ final class Scheduler
             unset($this->clockNoticed[$unit->key]);
             $deferred = $deferred || $plan->morePending;
 
+            $skipBlocked = false;
+            $skipMore = false;
             if ($plan->skippedOccurrences !== []) {
                 $skipped = $this->skip($unit, $plan->skippedOccurrences, $plan->skippedCapped, $now);
+                $skipBlocked = $skipped['blocked'];
+                $skipMore = $skipped['more'];
                 $lockBlocked = $lockBlocked || $skipped['blocked'];
-                $deferred = $deferred || $skipped['blocked'];
+                $deferred = $deferred || $skipped['blocked'] || $skipped['more'];
                 $record = $skipped['record'];
                 if ($record !== null) {
                     $records[] = $record;
@@ -186,7 +197,19 @@ final class Scheduler
                 }
             }
 
-            foreach ($plan->run as $occurrence) {
+            $run = $plan->run;
+            $held = false;
+            if (!$unit->task->preventOverlap) {
+                // Bound the ledger: only occurrences close enough to the durable cursor may run and leave a marker.
+                $cursor = $this->state->get($unit->key)->cursor ?? $cursor;
+                [$run, $trimmed] = $this->withinLedger($unit, $cursor, $run);
+                // A skipped range still being marked in chunks is progress, not a gap, unless the gap blocks it.
+                $held = ($trimmed && ($skipBlocked || !$skipMore)) || ($skipBlocked && $plan->skippedCapped && $run === []);
+            }
+
+            $ranAny = false;
+            $lockedAny = false;
+            foreach ($run as $occurrence) {
                 if ($token->isRequested() || $budget <= 0) {
                     $deferred = true;
                     break;
@@ -196,6 +219,8 @@ final class Scheduler
                     $records[] = $record;
                 }
                 if ($outcome === 'lock') {
+                    // Only a lock really held by another owner stalls the unit; a lock backend error is a failure.
+                    $lockedAny = $lockedAny || $record === null || $record->errorClass === null;
                     $lockBlocked = true;
                     if ($unit->task->preventOverlap) {
                         break; // later occurrences of this unit wait behind the running one
@@ -203,15 +228,28 @@ final class Scheduler
                     continue;
                 }
                 if ($outcome === 'ran') {
+                    $ranAny = true;
                     $budget--;
                 }
                 if ($outcome === 'paused') {
                     break;
                 }
             }
+
+            if (!$unit->task->preventOverlap) {
+                // Nothing could run, an earlier occurrence is held elsewhere and more is due: the unit is stalled behind it.
+                $held = $held || ($lockedAny && !$ranAny && $plan->morePending);
+                if ($held) {
+                    $ledgerHeld[] = $unit->key;
+                    $lockBlocked = true;
+                    $this->noticeLedgerBackpressure($unit, $this->state->get($unit->key)->cursor ?? $cursor, $now);
+                } else {
+                    unset($this->ledgerNoticed[$unit->key]);
+                }
+            }
         }
 
-        return new TickReport($now, $records, $deferred, $lockBlocked);
+        return new TickReport($now, $records, $deferred, $lockBlocked, $ledgerHeld);
     }
 
     /**
@@ -295,21 +333,23 @@ final class Scheduler
      */
     public function due(): array
     {
+        $this->assertOverlapSupported();
         $now = $this->clock->now();
         $due = [];
         foreach ($this->registry->units() as $unit) {
             if (!$unit->task->enabled) {
                 continue;
             }
-            if (!$unit->task->preventOverlap && !($this->state instanceof OccurrenceLedgerInterface)) {
-                throw new InvalidScheduleException('Tasks using allowOverlapping require a state store with an occurrence ledger.');
-            }
             $state = $this->state->get($unit->key);
             if ($state !== null && $state->paused) {
                 continue;
             }
             $plan = $this->planner->plan($unit->task->trigger, $unit->task->missedRunPolicy(), $state?->cursor, $now);
-            foreach ($plan->run as $occurrence) {
+            $run = $plan->run;
+            if (!$unit->task->preventOverlap && $state?->cursor !== null) {
+                [$run] = $this->withinLedger($unit, $state->cursor, $run);
+            }
+            foreach ($run as $occurrence) {
                 if ($this->state instanceof OccurrenceLedgerInterface && $this->state->isHandled($unit->key, $occurrence)) {
                     continue;
                 }
@@ -575,17 +615,26 @@ final class Scheduler
 
     /**
      * @param list<DateTimeImmutable> $occurrences
-     * @return array{record: ExecutionRecord|null, blocked: bool}
+     * @return array{record: ExecutionRecord|null, blocked: bool, more: bool}
      */
     private function skip(TaskUnit $unit, array $occurrences, bool $capped, DateTimeImmutable $now): array
     {
         $ledger = !$unit->task->preventOverlap && $this->state instanceof OccurrenceLedgerInterface ? $this->state : null;
+        $more = false;
+        if ($ledger !== null) {
+            // Skipped markers obey the same ledger bound; the rest of the range is skipped on a later tick. Trimming
+            // first also bounds the isHandled queries below to the limit.
+            $cursor = $this->state->get($unit->key)?->cursor;
+            if ($cursor !== null) {
+                [$occurrences, $more] = $this->withinLedger($unit, $cursor, $occurrences);
+            }
+        }
         $toSkip = $ledger === null ? $occurrences : array_values(array_filter(
             $occurrences,
             fn (DateTimeImmutable $occurrence): bool => !$ledger->isHandled($unit->key, $occurrence),
         ));
         if ($toSkip === []) {
-            return ['record' => null, 'blocked' => false];
+            return ['record' => null, 'blocked' => false, 'more' => $more];
         }
 
         $unitLock = null;
@@ -597,7 +646,7 @@ final class Scheduler
                     $unitLock = null;
                 }
                 if ($unitLock === null || !$this->renew($unitLock, $unit->task->lockSeconds)) {
-                    return ['record' => null, 'blocked' => true];
+                    return ['record' => null, 'blocked' => true, 'more' => $more];
                 }
             }
 
@@ -649,7 +698,7 @@ final class Scheduler
                 $this->emit(SchedulerEvent::fromRecord(SchedulerEventType::TASK_SKIPPED, $record, $now));
             }
 
-            return ['record' => $record, 'blocked' => $blocked];
+            return ['record' => $record, 'blocked' => $blocked, 'more' => $more];
         } finally {
             if ($unitLock !== null) {
                 $this->release($unitLock);
@@ -676,7 +725,7 @@ final class Scheduler
         // durable cursor can never be needed for recovery, so prune them on every overlapping tick.
         $ledger->pruneHandledThrough($unit->key, $cursor);
         $original = $cursor;
-        $limit = $this->options->skippedCountCap + $this->options->maxRunsPerTick + 1;
+        $limit = max($this->options->skippedCountCap + $this->options->maxRunsPerTick, $this->options->occurrenceLedgerLimit) + 1;
         for ($checked = 0; $checked < $limit; $checked++) {
             $next = $unit->task->trigger->nextAfter($cursor);
             if ($next === null || $next > $now || !$ledger->isHandled($unit->key, $next)) {
@@ -687,6 +736,84 @@ final class Scheduler
         if ($cursor > $original && $this->state->advance($unit->key, $cursor)) {
             $ledger->pruneHandledThrough($unit->key, $cursor);
         }
+    }
+
+    /** Validate every enabled overlapping task before anything runs: a bad configuration never runs half a tick. */
+    private function assertOverlapSupported(): void
+    {
+        if ($this->overlapValidated) {
+            return;
+        }
+        foreach ($this->registry->units() as $unit) {
+            if (!$unit->task->enabled || $unit->task->preventOverlap) {
+                continue;
+            }
+            if (!($this->state instanceof OccurrenceLedgerInterface)) {
+                throw new InvalidScheduleException('Tasks using allowOverlapping require a state store with an occurrence ledger.');
+            }
+            if ($unit->task->missedRunPolicy()->maxRuns > $this->options->occurrenceLedgerLimit) {
+                throw new InvalidScheduleException('The occurrence ledger limit must be at least the missed-run maxRuns of every allowOverlapping task.');
+            }
+        }
+        $this->overlapValidated = true;
+    }
+
+    /**
+     * Keep only the occurrences among the first occurrenceLedgerLimit after the cursor. The cursor only moves
+     * forward, so a stale cursor can only make this stricter: every marker stays within the limit of the durable
+     * cursor, across processes. Returns the admitted occurrences and whether any were held back.
+     *
+     * @param list<DateTimeImmutable> $occurrences oldest first
+     * @return array{list<DateTimeImmutable>, bool}
+     */
+    private function withinLedger(TaskUnit $unit, DateTimeImmutable $cursor, array $occurrences): array
+    {
+        if ($occurrences === []) {
+            return [[], false];
+        }
+        $last = $occurrences[count($occurrences) - 1];
+        $mark = Micro::of($cursor);
+        $cached = $this->ledgerHorizons[$unit->key] ?? null;
+        if ($cached !== null && $cached[0] === $mark) {
+            $horizon = $cached[1];
+            if ($last <= $horizon) {
+                return [$occurrences, false];
+            }
+        } else {
+            // Walk only as far as needed: in normal operation the last planned occurrence is a few steps away.
+            $horizon = $cursor;
+            for ($position = 0; $position < $this->options->occurrenceLedgerLimit; $position++) {
+                $horizon = $unit->task->trigger->nextAfter($horizon);
+                if ($horizon === null || $horizon >= $last) {
+                    return [$occurrences, false];
+                }
+            }
+            // A full walk is only needed while the unit is held; remember it until the cursor moves.
+            $this->ledgerHorizons[$unit->key] = [$mark, $horizon];
+        }
+        $admitted = array_values(array_filter($occurrences, static fn (DateTimeImmutable $occurrence): bool => $occurrence <= $horizon));
+
+        return [$admitted, count($admitted) < count($occurrences)];
+    }
+
+    private function noticeLedgerBackpressure(TaskUnit $unit, DateTimeImmutable $cursor, DateTimeImmutable $now): void
+    {
+        $mark = Micro::of($cursor);
+        if (($this->ledgerNoticed[$unit->key] ?? null) === $mark) {
+            return;
+        }
+        $this->ledgerNoticed[$unit->key] = $mark;
+        $this->emit(new SchedulerEvent(
+            SchedulerEventType::LEDGER_BACKPRESSURE,
+            $now,
+            $this->options->runnerId,
+            $unit->key,
+            $unit->task->id,
+            $unit->tenant?->key(),
+            $unit->task->trigger->nextAfter($cursor),
+            count: $this->options->occurrenceLedgerLimit,
+            reason: 'earlier_occurrence_unresolved',
+        ));
     }
 
     private function emit(SchedulerEvent $event): void

@@ -19,6 +19,7 @@ declare(strict_types=1);
  *   GTS_EVERY         interval in seconds for the "tick" task (0: the task is not declared)
  *   GTS_LOOKBACK      first-sight lookback seconds, for bounded adversarial tests
  *   GTS_ALLOW_OVERLAP use occurrence locks for the "tick" task when set to 1
+ *   GTS_LEDGER_LIMIT  occurrence ledger limit for overlapping tasks (default 1000)
  *   GTS_MYSQL_DSN / GTS_MYSQL_USER / GTS_MYSQL_PASSWORD, GTS_PGSQL_DSN / ..., GTS_REDIS_HOST / GTS_REDIS_PORT
  */
 
@@ -160,11 +161,12 @@ $now = $env('GTS_NOW');
 $clock = $now === '' ? new SystemClock() : new ManualClock($now);
 
 $lookback = max(0, min(86_400, $int('GTS_LOOKBACK', 60)));
-$factory = static function () use ($schedule, $storeConnection, $prefix, $backend, $clock, $lookback): Scheduler {
+$ledgerLimit = max(1, min(100_000, $int('GTS_LEDGER_LIMIT', 1_000)));
+$factory = static function () use ($schedule, $storeConnection, $prefix, $backend, $clock, $lookback, $ledgerLimit): Scheduler {
     $store = new PdoSchedulerStore($storeConnection, $prefix, 100, true);
 
     return new Scheduler($schedule->registry(), $store, $store, new CacheLockProvider(new LockManager($backend)), new TaskRunner(), $clock,
-        new SchedulerOptions(null, firstRunLookbackSeconds: $lookback, lockPrefix: 'gts-' . str_replace('_', '-', rtrim($prefix, '_'))));
+        new SchedulerOptions(null, firstRunLookbackSeconds: $lookback, occurrenceLedgerLimit: $ledgerLimit, lockPrefix: 'gts-' . str_replace('_', '-', rtrim($prefix, '_'))));
 };
 
 $registry = new CommandRegistry();

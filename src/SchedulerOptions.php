@@ -27,6 +27,12 @@ final class SchedulerOptions
         public readonly int $lockRetrySeconds = 5,
         /** Prefix of every lock name, to separate applications that share one lock backend. */
         public readonly string $lockPrefix = 'gouveatech-scheduler',
+        /**
+         * allowOverlapping tasks only: a unit runs or marks an occurrence only if it is among this many occurrences
+         * after its durable cursor. An earlier occurrence that stays unresolved therefore keeps at most this many
+         * ledger markers per unit; later occurrences wait (backpressure), reported by a ledger backpressure event.
+         */
+        public readonly int $occurrenceLedgerLimit = 1_000,
     ) {
         $this->runnerId = $runnerId ?? self::defaultRunnerId();
         if (preg_match('/\A[A-Za-z0-9._:-]{1,128}\z/D', $this->runnerId) !== 1) {
@@ -42,6 +48,7 @@ final class SchedulerOptions
             'Skipped count cap' => [$skippedCountCap, 1, 100_000],
             'Maximum idle' => [$maxIdleSeconds, 1, 3_600],
             'Lock retry' => [$lockRetrySeconds, 1, 3_600],
+            'Occurrence ledger limit' => [$occurrenceLedgerLimit, 1, 100_000],
         ] as $name => [$value, $min, $max]) {
             if ($value < $min || $value > $max) {
                 throw new InvalidScheduleException($name . ' must be between ' . $min . ' and ' . $max . '.');

@@ -21,6 +21,7 @@ use GouveaTech\Scheduler\Execution\TaskContext;
 use GouveaTech\Scheduler\Execution\TaskRunner;
 use GouveaTech\Scheduler\Execution\TaskStatus;
 use GouveaTech\Scheduler\Handler\TaskHandlerRegistry;
+use GouveaTech\Scheduler\Internal\Micro;
 use GouveaTech\Scheduler\Lock\CacheLockProvider;
 use GouveaTech\Scheduler\Schedule;
 use GouveaTech\Scheduler\Scheduler;
@@ -47,6 +48,13 @@ final class SchedulerTest extends TestCase
     {
         return function (TaskContext $context) use ($label): void {
             $this->runs[] = $label . ' ' . $context->occurrence->setTimezone(new \DateTimeZone('UTC'))->format('H:i');
+        };
+    }
+
+    private function secondsRecorder(string $label): \Closure
+    {
+        return function (TaskContext $context) use ($label): void {
+            $this->runs[] = $label . ' ' . $context->occurrence->setTimezone(new \DateTimeZone('UTC'))->format('H:i:s');
         };
     }
 
@@ -361,6 +369,184 @@ final class SchedulerTest extends TestCase
 
         self::assertFalse($state->isHandled('overlap', $cursor));
         self::assertSame([], $this->runs);
+    }
+
+    public function testOverlappingCatchUpStalledBehindAnUnresolvedOccurrenceIsReportedAndLosesNothing(): void
+    {
+        $h = new Harness('2026-03-01T12:00:10Z');
+        $h->state->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $schedule = new Schedule();
+        $schedule->call('m', $this->secondsRecorder('m'))->every(1)->allowOverlapping(60)->missedRuns(MissedRunPolicy::catchUp(3, 86_400));
+
+        try {
+            $h->scheduler($schedule, options: new SchedulerOptions('test-runner', occurrenceLedgerLimit: 2))->runDue();
+            self::fail('A ledger limit below the policy maxRuns must be rejected.');
+        } catch (InvalidScheduleException $invalid) {
+            self::assertStringContainsString('occurrence ledger limit', $invalid->getMessage());
+        }
+
+        $scheduler = $h->scheduler($schedule, options: new SchedulerOptions('test-runner', occurrenceLedgerLimit: 3));
+        $owner = $h->locks->tryAcquire('gouveatech-scheduler:m#' . (1_772_366_401 * 1_000_000), 60);
+        self::assertNotNull($owner);
+
+        self::assertSame(['12:00:01', '12:00:02', '12:00:03'], array_map(
+            static fn ($due): string => $due->occurrence->format('H:i:s'),
+            $scheduler->due(),
+        ));
+        $first = $scheduler->runDue();
+        self::assertSame([], $first->ledgerHeld, 'work was done this tick: not stalled');
+        self::assertSame(['m 12:00:02', 'm 12:00:03'], $this->runs);
+        $stalled = $scheduler->runDue();
+        self::assertSame(['m'], $stalled->ledgerHeld, 'nothing can run, the oldest occurrence is held and more is due');
+        self::assertTrue($stalled->lockBlocked, 'scheduler:work waits lockRetrySeconds, it does not spin');
+        self::assertFalse($stalled->hasFailures(), 'backpressure is a wait, not a failure');
+        $scheduler->runDue();
+        self::assertCount(2, $this->runs, 'held occurrences do not run while the earlier one is unresolved');
+        self::assertSame(2, self::markers($h->state, 'm'));
+        self::assertSame(1, $h->observer->count(SchedulerEventType::LEDGER_BACKPRESSURE), 'one diagnostic per open gap, not one per tick');
+        $event = array_values(array_filter($h->observer->events, static fn (SchedulerEvent $e): bool => $e->type === SchedulerEventType::LEDGER_BACKPRESSURE))[0];
+        self::assertSame(3, $event->count);
+        self::assertSame('2026-03-01T12:00:01+00:00', $event->occurrence?->format('c'), 'the event names the unresolved occurrence');
+        self::assertSame('2026-03-01T12:00:00+00:00', self::cursorOf($h, 'm')->format('c'));
+
+        self::assertTrue($owner->release());
+        $cursors = [];
+        for ($tick = 0; $tick < 10; $tick++) {
+            $report = $scheduler->runDue();
+            $cursors[] = Micro::of(self::cursorOf($h, 'm'));
+            if ($report->ledgerHeld === [] && !$report->deferred) {
+                break;
+            }
+        }
+        $sorted = $cursors;
+        sort($sorted);
+        self::assertSame($sorted, $cursors, 'the cursor is monotonic');
+        self::assertSame('2026-03-01T12:00:10+00:00', self::cursorOf($h, 'm')->format('c'));
+        $occurrences = array_map(static fn (string $run): string => substr($run, 2), $this->runs);
+        self::assertCount(10, $occurrences);
+        self::assertSame(array_unique($occurrences), $occurrences, 'no occurrence ran twice');
+        self::assertSame(0, self::markers($h->state, 'm'), 'markers are pruned once the prefix is contiguous');
+        self::assertSame(0, $h->observer->count(SchedulerEventType::TASK_SKIPPED), 'catch-up kept every held occurrence: nothing discarded');
+    }
+
+    public function testOverlappingLedgerLimitAlsoBoundsSkippedMarkersAndReportsACappedBlockedRange(): void
+    {
+        $h = new Harness('2026-03-01T12:00:00Z');
+        $h->state->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $schedule = new Schedule();
+        $schedule->call('m', $this->secondsRecorder('m'))->every(1)->allowOverlapping(600)->missedRuns(MissedRunPolicy::latest());
+        $scheduler = $h->scheduler($schedule, options: new SchedulerOptions('test-runner', skippedCountCap: 50_000, occurrenceLedgerLimit: 20));
+        $owner = $h->locks->tryAcquire('gouveatech-scheduler:m#' . (1_772_366_401 * 1_000_000), 600);
+        self::assertNotNull($owner);
+
+        $max = 0;
+        for ($tick = 0; $tick < 60; $tick++) {
+            $h->clock->advance(3);
+            $report = $scheduler->runDue();
+            $max = max($max, self::markers($h->state, 'm'));
+        }
+        self::assertLessThanOrEqual(19, $max, 'a permanent gap never keeps more markers than the limit, whatever skippedCountCap is');
+        self::assertSame(['m'], $report->ledgerHeld);
+        self::assertSame(1, $h->observer->count(SchedulerEventType::LEDGER_BACKPRESSURE));
+
+        // A new process over the same state reports the held unit again and still adds nothing.
+        $restarted = $h->scheduler($schedule, options: new SchedulerOptions('test-runner-2', skippedCountCap: 50_000, occurrenceLedgerLimit: 20));
+        $before = count($this->runs);
+        self::assertSame(['m'], $restarted->runDue()->ledgerHeld);
+        self::assertSame($before, count($this->runs));
+        self::assertSame(2, $h->observer->count(SchedulerEventType::LEDGER_BACKPRESSURE));
+
+        self::assertTrue($owner->release());
+        for ($tick = 0; $tick < 20; $tick++) {
+            $report = $restarted->runDue();
+            self::assertLessThanOrEqual(20, self::markers($h->state, 'm'));
+            if ($report->ledgerHeld === [] && !$report->deferred) {
+                break;
+            }
+        }
+        self::assertSame($h->clock->now()->format('c'), $h->state->get('m')?->cursor?->format('c'));
+        $occurrences = array_map(static fn (string $run): string => substr($run, 2), $this->runs);
+        self::assertSame(array_unique($occurrences), $occurrences, 'no occurrence ran twice');
+        $skipped = 0;
+        foreach ($h->observer->events as $event) {
+            if ($event->type === SchedulerEventType::TASK_SKIPPED) {
+                $skipped += $event->count;
+            }
+        }
+        $total = 60 * 3;
+        self::assertSame($total, $skipped + count($occurrences), 'every occurrence either ran once or was recorded as skipped');
+    }
+
+    public function testALockBackendFailureIsAFailureNotLedgerBackpressure(): void
+    {
+        $h = new Harness('2026-03-01T12:00:30Z');
+        $h->state->advance('m', new DateTimeImmutable('2026-03-01T12:00:00Z'));
+        $schedule = new Schedule();
+        $schedule->call('m', $this->secondsRecorder('m'))->every(1)->allowOverlapping(60)->missedRuns(MissedRunPolicy::catchUp(3, 86_400));
+        $provider = new class () implements \GouveaTech\Scheduler\Contract\TaskLockProviderInterface {
+            public function acquire(string $name, int $seconds): ?\GouveaTech\Scheduler\Contract\TaskLockInterface
+            {
+                throw new RuntimeException('lock backend down');
+            }
+
+            public function sharedAcrossProcesses(): bool
+            {
+                return true;
+            }
+
+            public function sharedAcrossHosts(): bool
+            {
+                return true;
+            }
+        };
+        $scheduler = new Scheduler($schedule->registry(), $h->state, $h->history, $provider, new TaskRunner(), $h->clock, new SchedulerOptions('r'), [$h->observer]);
+
+        foreach ([1, 2] as $_tick) {
+            $report = $scheduler->runDue();
+            self::assertSame([], $report->ledgerHeld, 'a failing lock backend is not reported as an unresolved earlier occurrence');
+            self::assertTrue($report->hasFailures());
+        }
+        self::assertSame(0, $h->observer->count(SchedulerEventType::LEDGER_BACKPRESSURE));
+        self::assertSame([], $this->runs);
+    }
+
+    public function testAnInvalidLedgerLimitIsRejectedBeforeAnyTaskRuns(): void
+    {
+        $h = new Harness('2026-03-01T12:00:30Z');
+        $schedule = new Schedule();
+        $schedule->call('a', $this->recorder('a'))->everyMinute();
+        $schedule->call('b', $this->recorder('b'))->every(1)->allowOverlapping(60)->missedRuns(MissedRunPolicy::catchUp(10, 86_400));
+        $scheduler = $h->scheduler($schedule, options: new SchedulerOptions('r', occurrenceLedgerLimit: 5));
+
+        foreach ([$scheduler->runDue(...), $scheduler->due(...)] as $call) {
+            try {
+                $call();
+                self::fail('A ledger limit below an overlapping task\'s maxRuns must be rejected.');
+            } catch (InvalidScheduleException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        self::assertSame([], $this->runs, 'no unit ran before the configuration was rejected');
+        self::assertNull($h->state->get('a'), 'no state was written either');
+        self::assertSame(['a', 'b'], array_map(static fn ($task): string => $task->id, $scheduler->registry()->all()), 'listing tasks still works');
+    }
+
+    private static function cursorOf(Harness $h, string $unitKey): DateTimeImmutable
+    {
+        $cursor = $h->state->get($unitKey)?->cursor;
+        self::assertNotNull($cursor);
+
+        return $cursor;
+    }
+
+    private static function markers(object $store, string $unitKey): int
+    {
+        $handled = (new \ReflectionProperty($store, 'handled'))->getValue($store);
+        self::assertIsArray($handled);
+        $unit = $handled[$unitKey] ?? [];
+        self::assertIsArray($unit);
+
+        return count($unit);
     }
 
     public function testFailureKeepsOnlyTheExceptionClass(): void
@@ -881,6 +1067,8 @@ final class SchedulerTest extends TestCase
             static fn (): SchedulerOptions => new SchedulerOptions('r', maxRunsPerTick: 0),
             static fn (): SchedulerOptions => new SchedulerOptions('r', maxIdleSeconds: 0),
             static fn (): SchedulerOptions => new SchedulerOptions('r', lockPrefix: 'a:b'),
+            static fn (): SchedulerOptions => new SchedulerOptions('r', occurrenceLedgerLimit: 0),
+            static fn (): SchedulerOptions => new SchedulerOptions('r', occurrenceLedgerLimit: 100_001),
         ] as $invalid) {
             try {
                 $invalid();
