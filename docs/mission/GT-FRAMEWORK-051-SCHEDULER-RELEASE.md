@@ -4,7 +4,7 @@
 - **Feito e provado:**
   - o ledger de `allowOverlapping()` agora é limitado (`a664e30`), com teste estabilizado em `97e3537`, que é o SHA funcional definitivo;
   - tag anotada `v0.1.0` (`f322e67` → `1562ebc`), Release publicada pelo workflow, Packagist cadastrado e indexado;
-  - consumidor público, smoke com 26 verificações e regressão distribuída 11/11.
+  - consumidor público, smoke com 26 verificações e regressão distribuída 11/11 (runs 51635518522 e, com os cenários estabilizados, 51639121586).
 - **Decisões fechadas:**
   - o limite do ledger é aplicado na admissão, contado a partir do cursor durável; marcadores nunca são apagados à frente do cursor;
   - `maxRuns` acima do limite é recusado antes de qualquer unidade rodar.
@@ -79,6 +79,18 @@ Na CI de `a664e30` (run 51630778646), 13 de 14 jobs passaram. O PHP 8.1 no Windo
 
 Em `97e3537`, o teste passou a usar lease de 2 s, renovada a cada 250 ms, com a segunda instância entrando depois que a lease sem renovação já teria expirado. A prova continua a mesma: só a renovação mantém a outra instância fora. A CI do commit, run 51631420221, passou em 14 de 14.
 
+### 2.5 Estabilização posterior à publicação
+
+Depois da tag, a segunda execução da regressão publicada (run 51636766744, em `5ccf839`) falhou num único job, o PHP 8.4 no Windows, na passada com classmap autoritativo. O teste era o meu cenário novo de processos: a "vítima", que segura a ocorrência mais antiga, tinha lease de 3 s sem renovação. Num runner lento, a lease expirou antes do terceiro processo rodar, e ele assumiu a ocorrência em vez de ficar retido. O cenário preexistente com processo morto tinha a mesma fragilidade.
+
+| Commit | Correção |
+|---|---|
+| `6d8f0fb` | Nos dois cenários, a vítima viva renova a lease a cada 500 ms. Depois de morta, a lease continua expirando em 3 s. |
+| `ca21d9b` | Os testes da tag são imutáveis. A regressão publicada passa a usar os testes de `6d8f0fb` (`TESTS_SHA`) e prova que esse commit descende da tag e tem `src`, `examples` e `composer.json` idênticos aos dela. O pacote continua vindo do Packagist e passa pelo `diff -r` contra o `git archive` da tag. |
+| `e8c5108` | O `release.yml` reverificava a tag a cada CI verde e falhou (run 51638838051) porque `tests` mudou depois dela. A Release e a tag não foram afetadas. Agora o workflow encerra com sucesso quando a Release já existe; a verificação completa continua valendo para a primeira publicação. |
+
+O pacote distribuído não mudou: os testes ficam fora dele por `export-ignore`.
+
 ## 3. SHAs e preflight
 
 | Item | Valor |
@@ -89,6 +101,7 @@ Em `97e3537`, o teste passou a usar lease de 2 s, renovada a cada 250 ms, com a 
 | Tag anotada | objeto `f322e671efddb99e568ceba67f411293cd535328` → `1562ebc`; tagger Angelo Gouvea |
 | Workflow de publicação | `aa67658` (CI 51632069967, 14/14) |
 | Regressão publicada | `bd9e4ad` (CI 51635518584, 14/14; regressão 51635518522, 11/11) |
+| Estabilização pós-publicação | `6d8f0fb` (testes), `ca21d9b` (testes fixados na regressão), `e8c5108` (release workflow): CI 51639121595, 14/14; regressão 51639121586, 11/11; Stable release 51639720329, sucesso sem republicar |
 
 Preflight conferido:
 - árvore limpa e `main` sincronizado;
@@ -182,6 +195,8 @@ Não simulei lock em PostgreSQL. O Cache 0.1.0 não tem esse backend, e os cená
 
 O ensaio local do mesmo procedimento, com PHP 8.5 no Windows, teve 256 testes e 3.306 asserções.
 
+A segunda execução (51636766744) falhou num job por causa da instabilidade de teste descrita em 2.5. Com os testes fixados em `6d8f0fb`, a run [51639121586](https://github.com/gouveatech/scheduler/actions/runs/51639121586) passou em 11 de 11, com as mesmas contagens por job.
+
 ## 8. Qualidade e CI
 
 **Local** (PHP 8.5, Windows):
@@ -196,7 +211,7 @@ O ensaio local do mesmo procedimento, com PHP 8.5 no Windows, teve 256 testes e 
 | Demo | passou |
 | Code Audit `scan --changed` e `git-meta` | 0 achados em todos os commits e na tag |
 
-**CI completa** (14 jobs): PHP 8.1–8.5 em Ubuntu e Windows, serviços reais, consumidor limpo em Ubuntu e Windows, e Code Audit com Git metadata. Passou em 14 de 14 em `97e3537`, `1562ebc`, `aa67658` e `bd9e4ad`; a CI do commit deste relatório é conferida no encerramento.
+**CI completa** (14 jobs): PHP 8.1–8.5 em Ubuntu e Windows, serviços reais, consumidor limpo em Ubuntu e Windows, e Code Audit com Git metadata. Passou em 14 de 14 em `97e3537`, `1562ebc`, `aa67658`, `bd9e4ad`, `5ccf839`, `ca21d9b` e `e8c5108`; a CI do commit final deste relatório é conferida no encerramento.
 
 Os workflows mostram avisos do GitHub sobre a descontinuação do Node 20 no `actions/checkout@v4`, forçado a rodar no Node 24. Isso é informativo: nenhum job falhou e o comportamento é o mesmo dos demais repositórios GouveaTech.
 
