@@ -215,13 +215,15 @@ trait ProcessScenarios
     public function testCooperativeRenewalKeepsOtherInstancesOut(): void
     {
         $prefix = $this->prepare();
-        $now = ['GTS_NOW' => '2026-03-01T12:00:30Z', 'GTS_LOCK_SECONDS' => '1'];
+        // A 2 s lease renewed every 250 ms leaves room for a loaded CI runner to pause the owner briefly; the other
+        // instance starts after the unrenewed lease would already have expired, so only renewal keeps it out.
+        $now = ['GTS_NOW' => '2026-03-01T12:00:30Z', 'GTS_LOCK_SECONDS' => '2'];
         $setup = Processes::start(['scheduler:status'], $this->env($prefix), $this->dir);
         self::assertSame(0, Processes::wait($setup, 60.0), Processes::read($setup['err']));
 
-        $owner = Processes::start(['scheduler:run'], $this->env($prefix, $now + ['GTS_SLEEP_MS' => '3500', 'GTS_RENEW_MS' => '250']), $this->dir);
+        $owner = Processes::start(['scheduler:run'], $this->env($prefix, $now + ['GTS_SLEEP_MS' => '6000', 'GTS_RENEW_MS' => '250']), $this->dir);
         Processes::waitUntil(fn (): bool => count(Processes::events($this->logFile, 'start')) === 1, 60.0, 'the owner');
-        usleep(1_800_000);
+        usleep(2_800_000);
         $other = Processes::start(['scheduler:run'], $this->env($prefix, $now), $this->dir);
         self::assertSame(0, Processes::wait($other, 60.0));
         self::assertStringContainsString('lock_unavailable minute', Processes::read($other['out']));
