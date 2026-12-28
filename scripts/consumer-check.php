@@ -213,7 +213,7 @@ $autoloads = static function (string $label, array $scripts) use ($work, $compos
 $autoloads('minimal consumer', [$work . '/app/smoke.php']);
 
 [$code, $out] = runCommand([$composer, 'require', 'gouveatech/queues:^0.1.0', 'gouveatech/logging:^0.1.0', 'gouveatech/events:^0.1.0',
-    'gouveatech/multitenant:^0.1.0', 'psr/log:^3.0', 'psr/event-dispatcher:^1.0', '--no-interaction', '--no-progress', '--prefer-dist'], $work . '/app');
+    'gouveatech/multitenant:^0.1.0', 'psr/log:^3.0', 'psr/event-dispatcher:^1.0', '--with-all-dependencies', '--no-interaction', '--no-progress', '--prefer-dist'], $work . '/app');
 if ($code !== 0) {
     failCheck('optional integrations install failed', $out);
 }

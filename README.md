@@ -2,13 +2,14 @@
 
 Cron and interval task scheduler for the GouveaTech PHP Framework: five-field cron, calendar helpers, run-once and absolute intervals, time windows, IANA time zones with explicit daylight-saving rules, overlap locks through `gouveatech/cache`, bounded missed-run policies, a persistent state and history store, tenant and Core scope isolation, optional dispatch to `gouveatech/queues`, and console commands.
 
-PHP 8.1–8.5. MIT licence. Version 0.1.0 is the first stable release ([release notes](docs/RELEASE-NOTES-v0.1.0.md)).
+PHP 8.1–8.5. Version 0.2.0 is the source-available release ([release notes](docs/RELEASE-NOTES-v0.2.0.md)).
+The published `v0.1.0` release remains under its original MIT terms.
 
 ```text
 composer require gouveatech/scheduler
 ```
 
-Runtime dependencies: `gouveatech/core`, `gouveatech/console`, `gouveatech/cache` and `psr/container`. Queues, Multitenant, Logging (PSR-3) and Events (PSR-14) integrations are optional.
+Runtime dependencies: `gouveatech/core ^0.1.0 || ^0.2.1`, `gouveatech/console ^0.1.1 || ^0.2.0`, `gouveatech/cache ^0.1.0 || ^0.2.0` and `psr/container`. Queues, Multitenant, Logging (PSR-3) and Events (PSR-14) integrations are optional.
 
 ## Quick start
 
@@ -114,3 +115,16 @@ These are examples to adapt; the package never changes system settings. `schedul
 - [Threat model](docs/THREAT-MODEL.md).
 - [AI agent guidance](docs/ai/README.md), [llms.txt](llms.txt).
 - [Changelog](CHANGELOG.md), [Security policy](SECURITY.md), [Contributing](CONTRIBUTING.md).
+
+## License
+
+Starting with `v0.2.0`, this package is source-available under the MIT License,
+Commons Clause 1.0 and GouveaTech Commercial Integration and Attribution
+Addendum 1.0. The terms permit free use, modification and integration in
+commercial software and SaaS, while restricting sale of the library itself or
+a substantially equivalent derivative. Retain the included copyright,
+license and attribution notices. This combined license is not approved by the
+Open Source Initiative.
+
+The published `v0.1.0` release remains under its original MIT terms. See
+[LICENSE](LICENSE) for the complete terms for this version.

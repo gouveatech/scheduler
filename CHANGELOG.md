@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 2026-12-28
+
+### Changed
+
+- The license is now source-available under MIT + Commons Clause 1.0 + GouveaTech Commercial Integration and Attribution Addendum 1.0. The published `v0.1.0` release remains under its original MIT terms.
+- Composer requirements now accept the source-available releases of: `gouveatech/cache` ^0.1.0 || ^0.2.0, `gouveatech/console` ^0.1.1 || ^0.2.0, `gouveatech/core` ^0.1.0 || ^0.2.1.
+- Runtime APIs and behavior are unchanged.
+
 ## 0.1.0 — 2026-12-24
 
 First stable release. Independent audit GT-FRAMEWORK-046; occurrence ledger bound and independent review in GT-FRAMEWORK-051. See [docs/RELEASE-NOTES-v0.1.0.md](docs/RELEASE-NOTES-v0.1.0.md).
